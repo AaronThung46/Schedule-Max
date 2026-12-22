@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import date
@@ -49,6 +50,40 @@ Rules:
 """
 
 MAX_TOTAL_CHARS = 85_000
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+MAX_RETRIES = 3
+
+GEMINI_RESPONSE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "course_code_hint": {"type": "STRING", "nullable": True},
+        "course_name_hint": {"type": "STRING", "nullable": True},
+        "professor_hint": {"type": "STRING", "nullable": True},
+        "events": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "title": {"type": "STRING"},
+                    "event_type": {
+                        "type": "STRING",
+                        "enum": ["exam", "hw", "quiz", "project", "lecture", "other"],
+                    },
+                    "due_date": {"type": "STRING"},
+                    "due_time": {"type": "STRING", "nullable": True},
+                    "end_date": {"type": "STRING", "nullable": True},
+                    "location": {"type": "STRING", "nullable": True},
+                    "weight": {"type": "STRING", "nullable": True},
+                    "description": {"type": "STRING", "nullable": True},
+                    "source_url": {"type": "STRING", "nullable": True},
+                    "confidence": {"type": "STRING", "enum": ["high", "medium", "low"]},
+                },
+                "required": ["title", "event_type", "due_date", "confidence"],
+            },
+        },
+    },
+    "required": ["events"],
+}
 
 
 def _build_user_prompt(
@@ -92,18 +127,78 @@ def _strip_json_fences(raw: str) -> str:
     return text
 
 
+def _remove_trailing_commas(text: str) -> str:
+    """Remove trailing commas before closing braces/brackets."""
+    return re.sub(r",\s*([}\]])", r"\1", text)
+
+
+def _salvage_event_objects(text: str) -> tuple[list[dict], dict[str, str | None]]:
+    """Salvage complete event JSON objects from partially malformed/truncated output."""
+    hints: dict[str, str | None] = {
+        "course_code_hint": None,
+        "course_name_hint": None,
+        "professor_hint": None,
+    }
+    for key in hints:
+        match = re.search(rf'"{key}"\s*:\s*"([^"]*)"', text)
+        if match:
+            hints[key] = match.group(1)
+
+    events_idx = text.find('"events"')
+    search_text = text[events_idx:] if events_idx != -1 else text
+    decoder = json.JSONDecoder()
+    salvaged: list[dict] = []
+    pos = 0
+    while True:
+        start = search_text.find("{", pos)
+        if start == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(search_text, start)
+        except json.JSONDecodeError:
+            pos = start + 1
+            continue
+        if isinstance(obj, dict) and "title" in obj and "due_date" in obj:
+            salvaged.append(obj)
+            pos = end
+        else:
+            pos = start + 1
+    return salvaged, hints
+
+
 def _parse_batch_safely(raw_json: str, default_url: str | None = None) -> tuple[ExtractionBatch, list[str]]:
-    """Parse LLM JSON leniently so one malformed event doesn't drop the whole batch."""
+    """Parse LLM JSON leniently so malformed output or one bad item doesn't crash ingestion."""
     warnings: list[str] = []
     cleaned = _strip_json_fences(raw_json)
-    try:
-        data = json.loads(cleaned)
-    except json.JSONDecodeError as exc:
-        # Attempt to extract the outermost JSON object
-        brace_match = re.search(r"\{[\s\S]*\}", cleaned)
-        if not brace_match:
-            raise ValueError(f"LLM did not return valid JSON: {exc}") from exc
-        data = json.loads(brace_match.group(0))
+    data: dict | None = None
+    last_error: json.JSONDecodeError | None = None
+
+    candidates = [cleaned, _remove_trailing_commas(cleaned)]
+    brace_match = re.search(r"\{[\s\S]*\}", cleaned)
+    if brace_match:
+        inner = brace_match.group(0)
+        candidates.extend([inner, _remove_trailing_commas(inner)])
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                data = parsed
+                break
+        except json.JSONDecodeError as exc:
+            last_error = exc
+
+    if data is None:
+        salvaged, hints = _salvage_event_objects(_remove_trailing_commas(cleaned))
+        if salvaged:
+            warnings.append(
+                f"Model returned partially malformed JSON; recovered {len(salvaged)} event(s)."
+            )
+            data = {**hints, "events": salvaged}
+        else:
+            raise ValueError(
+                f"LLM returned invalid JSON and no events could be recovered: {last_error}"
+            )
 
     raw_events = data.get("events", []) if isinstance(data, dict) else []
     valid_events: list[ExtractedEvent] = []
@@ -168,15 +263,48 @@ class LLMExtractor:
         user_prompt = _build_user_prompt(documents, course_code=course_code, course_name=course_name)
         default_url = documents[0].url
 
+        extra_warnings: list[str] = []
         if provider == "gemini":
-            raw_json = await self._call_gemini(user_prompt)
+            raw_json, extra_warnings = await self._call_gemini(user_prompt)
         else:
             raw_json = await self._call_openai_compatible(user_prompt)
 
         batch, warnings = _parse_batch_safely(raw_json, default_url=default_url)
-        return batch, provider, warnings
+        return batch, provider, extra_warnings + warnings
 
-    async def _call_gemini(self, user_prompt: str) -> str:
+    async def _post_with_retry(
+        self,
+        url: str,
+        payload: dict,
+        headers: dict[str, str] | None = None,
+        provider_label: str = "LLM",
+    ) -> dict:
+        last_err: str = ""
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            for attempt in range(1, MAX_RETRIES + 1):
+                try:
+                    resp = await client.post(url, json=payload, headers=headers)
+                except httpx.RequestError as exc:
+                    last_err = f"{provider_label} network error: {exc}"
+                    if attempt < MAX_RETRIES:
+                        await asyncio.sleep(1.5 * (2 ** (attempt - 1)))
+                        continue
+                    raise RuntimeError(last_err) from exc
+
+                if resp.status_code in RETRYABLE_STATUS_CODES and attempt < MAX_RETRIES:
+                    last_err = f"{provider_label} API error ({resp.status_code}): {resp.text[:300]}"
+                    await asyncio.sleep(1.5 * (2 ** (attempt - 1)))
+                    continue
+
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"{provider_label} API error ({resp.status_code}): {resp.text[:300]}"
+                    )
+                return resp.json()
+
+        raise RuntimeError(last_err or f"{provider_label} request failed after retries.")
+
+    async def _call_gemini(self, user_prompt: str) -> tuple[str, list[str]]:
         api_key = self.settings.gemini_api_key.strip()
         model = self.settings.gemini_model.strip()
         url = (
@@ -188,17 +316,22 @@ class LLMExtractor:
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             "generationConfig": {
                 "temperature": 0.1,
+                "maxOutputTokens": 8192,
                 "responseMimeType": "application/json",
+                "responseSchema": GEMINI_RESPONSE_SCHEMA,
             },
         }
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(url, json=payload)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Gemini API error ({resp.status_code}): {resp.text[:300]}")
-            body = resp.json()
+        body = await self._post_with_retry(url, payload, provider_label=f"Gemini ({model})")
 
+        warnings: list[str] = []
         try:
-            return body["candidates"][0]["content"]["parts"][0]["text"]
+            candidate = body["candidates"][0]
+            if candidate.get("finishReason") == "MAX_TOKENS":
+                warnings.append(
+                    "Gemini hit the output token limit; some events may have been truncated."
+                )
+            text = candidate["content"]["parts"][0]["text"]
+            return text, warnings
         except (KeyError, IndexError) as exc:
             raise RuntimeError(f"Unexpected Gemini response format: {exc}") from exc
 
@@ -218,11 +351,9 @@ class LLMExtractor:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"OpenAI-compatible API error ({resp.status_code}): {resp.text[:300]}")
-            body = resp.json()
+        body = await self._post_with_retry(
+            url, payload, headers=headers, provider_label=f"OpenAI-compatible ({model})"
+        )
 
         try:
             return body["choices"][0]["message"]["content"]

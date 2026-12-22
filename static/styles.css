@@ -518,6 +518,14 @@ html, body {
   text-overflow: ellipsis;
 }
 
+.course-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.course-action-btn,
 .course-del-btn {
   opacity: 0;
   border: none;
@@ -527,11 +535,20 @@ html, body {
   padding: 2px 4px;
   border-radius: 4px;
   font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   transition: opacity 0.12s, color 0.12s, background 0.12s;
 }
 
+.course-item:hover .course-action-btn,
 .course-item:hover .course-del-btn {
   opacity: 1;
+}
+
+.course-action-btn:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .course-del-btn:hover {
@@ -1255,7 +1272,9 @@ html, body {
   padding: 14px 20px;
   border-top: 1px solid var(--border);
   display: flex;
-  justify-content: flex-end;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
 }
 
 /* Modal */

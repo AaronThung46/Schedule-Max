@@ -93,6 +93,32 @@ function escapeHtml(str) {
     .replace(/'/g, "&#39;");
 }
 
+function triggerDownload(url) {
+  const link = document.createElement("a");
+  link.href = url;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+function buildFilteredExportUrl() {
+  const params = new URLSearchParams();
+  if (state.courses.length > 0 && state.visibleCourseIds.size < state.courses.length) {
+    params.set("course_ids", [...state.visibleCourseIds].join(","));
+  }
+  const allTypes = ["exam", "hw", "quiz", "project", "other"];
+  if (state.activeTypes.size < allTypes.length) {
+    const selected = [...state.activeTypes];
+    if (selected.includes("other")) selected.push("lecture");
+    params.set("event_types", selected.join(","));
+  }
+  const q = state.searchQuery.trim();
+  if (q) params.set("search", q);
+  const qs = params.toString();
+  return qs ? `/api/export/ics?${qs}` : "/api/export/ics";
+}
+
 function showToast(message, kind = "info") {
   const container = document.getElementById("toastContainer");
   const el = document.createElement("div");
@@ -236,7 +262,16 @@ function renderSidebar() {
             <div class="course-name" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</div>
             ${profLine}
           </div>
-          <button class="course-del-btn" data-delete-course="${c.id}" title="Delete ${escapeHtml(c.code)}">✕</button>
+          <div class="course-actions">
+            <button class="course-action-btn" data-export-course="${c.id}" title="Export ${escapeHtml(c.code)} as .ics" aria-label="Export ${escapeHtml(c.code)} as .ics">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+            </button>
+            <button class="course-del-btn" data-delete-course="${c.id}" title="Delete ${escapeHtml(c.code)}">✕</button>
+          </div>
         </div>
       `;
     })
@@ -258,6 +293,16 @@ function renderSidebar() {
       else state.visibleCourseIds.add(id);
       renderSidebar();
       renderActiveView();
+    });
+  });
+
+  listEl.querySelectorAll("[data-export-course]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = Number(btn.dataset.exportCourse);
+      const course = state.courses.find((c) => c.id === id);
+      triggerDownload(`/api/export/ics?course_ids=${id}`);
+      if (course) showToast(`Exported ${course.code} (.ics)`, "success");
     });
   });
 
@@ -808,9 +853,29 @@ function wireEvents() {
     }
   });
 
+  // Export consolidated .ics (respects active filters)
+  document.getElementById("exportIcsBtn").addEventListener("click", () => {
+    if (state.courses.length === 0) {
+      showToast("Add courses or load the demo term before exporting.", "error");
+      return;
+    }
+    const visible = getFilteredEvents();
+    if (visible.length === 0) {
+      showToast("No visible events match your current filters.", "error");
+      return;
+    }
+    triggerDownload(buildFilteredExportUrl());
+    showToast(`Exported ${visible.length} event(s) to .ics`, "success");
+  });
+
   // Drawer
   document.getElementById("closeDrawerBtn").addEventListener("click", closeDrawer);
   document.getElementById("drawerBackdrop").addEventListener("click", closeDrawer);
+  document.getElementById("downloadEventIcsBtn").addEventListener("click", () => {
+    if (!state.selectedEvent) return;
+    triggerDownload(`/api/events/${state.selectedEvent.id}/ics`);
+    showToast(`Exported "${state.selectedEvent.title}" (.ics)`, "success");
+  });
   document.getElementById("deleteEventBtn").addEventListener("click", async () => {
     if (!state.selectedEvent) return;
     const ev = state.selectedEvent;

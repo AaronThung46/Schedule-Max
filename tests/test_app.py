@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.database import Database
 from app.extractor import _parse_batch_safely
+from app.ics_export import escape_ics_text, events_to_ics, fold_ics_line
 from app.main import create_app
 from app.scraper import (
     discover_relevant_links,
@@ -118,6 +119,53 @@ def test_parse_llm_batch_skips_invalid_items() -> None:
     assert len(warnings) == 1
 
 
+def test_parse_llm_batch_repairs_trailing_commas_and_truncation() -> None:
+    trailing = """
+    {
+      "course_code_hint": "MATH 240",
+      "events": [
+        {
+          "title": "Quiz 1",
+          "event_type": "quiz",
+          "due_date": "2026-10-15",
+          "confidence": "high",
+        },
+      ],
+    }
+    """
+    batch, warnings = _parse_batch_safely(trailing, default_url="https://example.edu/math240")
+    assert len(batch.events) == 1
+    assert batch.events[0].title == "Quiz 1"
+    assert warnings == []
+
+    truncated = """
+    {
+      "course_code_hint": "BIO 115",
+      "events": [
+        {
+          "title": "Lab 1",
+          "event_type": "hw",
+          "due_date": "2026-10-20",
+          "confidence": "high"
+        },
+        {
+          "title": "Midterm Exam"
+          "event_type": "exam",
+          "due_date": "2026-10-28",
+          "confidence": "high"
+        },
+        {
+          "title": "Final Exam",
+          "event_type": "exam",
+          "due_date": "2026-12-
+    """
+    batch2, warnings2 = _parse_batch_safely(truncated, default_url="https://example.edu/bio115")
+    assert len(batch2.events) == 1
+    assert batch2.events[0].title == "Lab 1"
+    assert batch2.course_code_hint == "BIO 115"
+    assert any("recovered 1 event" in w for w in warnings2)
+
+
 def test_api_index_and_status(client: TestClient) -> None:
     r = client.get("/")
     assert r.status_code == 200
@@ -173,3 +221,91 @@ def test_demo_seed_filter_and_delete_flow(client: TestClient) -> None:
     assert client.delete("/api/reset").status_code == 200
     assert client.get("/api/courses").json() == []
     assert client.get("/api/events").json() == []
+
+
+def test_ics_export_escaping_folding_and_late_night_clamp() -> None:
+    assert escape_ics_text("Midterm, Part 1; Room A\\B\nBring ID") == (
+        "Midterm\\, Part 1\\; Room A\\\\B\\nBring ID"
+    )
+
+    long_line = "DESCRIPTION:" + "A" * 120
+    folded = fold_ics_line(long_line)
+    parts = folded.split("\r\n")
+    assert len(parts) >= 2
+    assert len(parts[0].encode("utf-8")) <= 75
+    assert parts[1].startswith(" ")
+    assert parts[0] + "".join(p[1:] for p in parts[1:]) == long_line
+
+    ics = events_to_ics(
+        [
+            {
+                "id": 1,
+                "fingerprint": "abc123",
+                "course_code": "CS 320",
+                "course_name": "Algorithms",
+                "professor": "Prof. Patel",
+                "title": "HW 4: DP, Graphs; Extra",
+                "event_type": "hw",
+                "due_date": "2026-11-10",
+                "due_time": "23:59",
+                "weight": "5%",
+                "description": "Submit PDF on Gradescope.",
+                "source_url": "https://example.edu/cs320",
+            },
+            {
+                "id": 2,
+                "fingerprint": "def456",
+                "course_code": "MATH 240",
+                "course_name": "Linear Algebra",
+                "professor": "",
+                "title": "Project Due",
+                "event_type": "project",
+                "due_date": "2026-11-12",
+                "due_time": None,
+            },
+        ]
+    )
+    assert "BEGIN:VCALENDAR\r\n" in ics
+    assert "END:VCALENDAR\r\n" in ics
+    # 23:59 deadline stays on 20261110 (never rolls to 20261111)
+    assert "DTSTART:20261110T235900" in ics
+    assert "DTEND:20261110T235900" in ics
+    # All-day event uses exclusive next-day DTEND
+    assert "DTSTART;VALUE=DATE:20261112" in ics
+    assert "DTEND;VALUE=DATE:20261113" in ics
+    assert "UID:schedule-max-abc123@schedule-max.local" in ics
+
+
+def test_api_export_ics_endpoints(client: TestClient) -> None:
+    client.post("/api/demo/load")
+    courses = client.get("/api/courses").json()
+    cs_course = next(c for c in courses if c["code"] == "CS 320")
+
+    # Full consolidated export
+    full_resp = client.get("/api/export/ics")
+    assert full_resp.status_code == 200
+    assert full_resp.headers["content-type"].startswith("text/calendar")
+    assert "schedule-max.ics" in full_resp.headers["content-disposition"]
+    assert full_resp.text.count("BEGIN:VEVENT") > 10
+
+    # Per-course export
+    cs_resp = client.get("/api/export/ics", params={"course_ids": str(cs_course["id"])})
+    assert cs_resp.status_code == 200
+    assert "CS-320.ics" in cs_resp.headers["content-disposition"]
+    assert "[CS 320]" in cs_resp.text
+    assert "[MATH 240]" not in cs_resp.text
+
+    # Filtered by event type
+    exam_resp = client.get("/api/export/ics", params={"event_types": "exam"})
+    assert exam_resp.status_code == 200
+    assert "Midterm" in exam_resp.text or "Final" in exam_resp.text
+    assert "Problem Set" not in exam_resp.text
+
+    # Single-event export
+    first_event = client.get("/api/events").json()[0]
+    single_resp = client.get(f"/api/events/{first_event['id']}/ics")
+    assert single_resp.status_code == 200
+    assert single_resp.text.count("BEGIN:VEVENT") == 1
+    assert ".ics" in single_resp.headers["content-disposition"]
+
+    assert client.get("/api/events/99999/ics").status_code == 404

@@ -6,13 +6,14 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from app.config import Settings, get_settings
 from app.database import Database
 from app.demo_data import seed_demo_term
 from app.extractor import LLMExtractor
+from app.ics_export import events_to_ics, safe_ics_filename
 from app.schemas import (
     CourseCreate,
     CourseOut,
@@ -167,6 +168,65 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         return {"deleted": True, "event_id": event_id}
 
     # ------------------------------------------------------------------
+    # Export: RFC 5545 .ics calendar files
+    # ------------------------------------------------------------------
+
+    @app.get("/api/export/ics")
+    async def export_ics(
+        course_ids: str | None = Query(default=None, description="Comma-separated course IDs"),
+        event_types: str | None = Query(default=None, description="Comma-separated event types"),
+        start_date: str | None = Query(default=None),
+        end_date: str | None = Query(default=None),
+        search: str | None = Query(default=None),
+    ) -> Response:
+        parsed_course_ids: list[int] | None = None
+        if course_ids:
+            try:
+                parsed_course_ids = [int(x.strip()) for x in course_ids.split(",") if x.strip()]
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid course_ids parameter.") from exc
+
+        parsed_types: list[str] | None = None
+        if event_types:
+            parsed_types = [x.strip() for x in event_types.split(",") if x.strip()]
+
+        events = app_db.list_events(
+            course_ids=parsed_course_ids,
+            event_types=parsed_types,
+            start_date=start_date,
+            end_date=end_date,
+            search=search,
+        )
+
+        cal_name = "Schedule Max"
+        filename = "schedule-max.ics"
+        if parsed_course_ids and len(parsed_course_ids) == 1:
+            course = app_db.get_course(parsed_course_ids[0])
+            if course:
+                cal_name = f"{course['code']} — {course['name']}"
+                filename = safe_ics_filename(course["code"])
+
+        ics_body = events_to_ics(events, calendar_name=cal_name)
+        return Response(
+            content=ics_body,
+            media_type="text/calendar; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.get("/api/events/{event_id}/ics")
+    async def export_single_event_ics(event_id: int) -> Response:
+        ev = app_db.get_event(event_id)
+        if not ev:
+            raise HTTPException(status_code=404, detail="Event not found.")
+        ics_body = events_to_ics([ev], calendar_name=f"{ev['course_code']} — {ev['title']}")
+        filename = safe_ics_filename(f"{ev['course_code']}-{ev['title']}")
+        return Response(
+            content=ics_body,
+            media_type="text/calendar; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    # ------------------------------------------------------------------
     # Ingestion: URLs (with shallow crawling + linked PDFs)
     # ------------------------------------------------------------------
 
@@ -180,11 +240,14 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         )
 
         warnings = list(crawl.warnings)
-        batch, provider_used, ext_warnings = await extractor.extract(
-            documents=crawl.documents,
-            course_code=payload.course_code,
-            course_name=payload.course_name,
-        )
+        try:
+            batch, provider_used, ext_warnings = await extractor.extract(
+                documents=crawl.documents,
+                course_code=payload.course_code,
+                course_name=payload.course_name,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         warnings.extend(ext_warnings)
 
         # Resolve or create target course
@@ -297,11 +360,14 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             is_pdf=True,
         )
 
-        batch, provider_used, warnings = await extractor.extract(
-            documents=[doc],
-            course_code=course_code,
-            course_name=course_name,
-        )
+        try:
+            batch, provider_used, warnings = await extractor.extract(
+                documents=[doc],
+                course_code=course_code,
+                course_name=course_name,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
         if course_id is not None:
             course = app_db.get_course(course_id)
