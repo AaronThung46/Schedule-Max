@@ -1,0 +1,205 @@
+"""Pydantic schemas for API requests, responses, and LLM extraction."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+EventType = Literal["exam", "hw", "quiz", "project", "lecture", "other"]
+Confidence = Literal["high", "medium", "low"]
+ReviewStatus = Literal["approved", "needs_review", "dismissed"]
+
+COURSE_COLOR_PALETTE = [
+    "#4f46e5",  # indigo
+    "#0891b2",  # cyan
+    "#059669",  # emerald
+    "#d97706",  # amber
+    "#e11d48",  # rose
+    "#7c3aed",  # violet
+    "#2563eb",  # blue
+    "#db2777",  # pink
+]
+
+
+def compute_event_fingerprint(
+    course_id: int,
+    title: str,
+    due_date: str,
+    event_type: str,
+) -> str:
+    """Create a stable fingerprint for deduplicating scraped events."""
+    normalized_title = re.sub(r"\s+", " ", title.strip().lower())
+    normalized_title = re.sub(r"[^a-z0-9 ]", "", normalized_title)
+    raw = f"{course_id}|{event_type.lower()}|{due_date.strip()}|{normalized_title}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+# ---------------------------------------------------------------------------
+# Course schemas
+# ---------------------------------------------------------------------------
+
+class CourseCreate(BaseModel):
+    code: str = Field(..., min_length=1, max_length=32)
+    name: str = Field(..., min_length=1, max_length=120)
+    professor: str = Field(default="", max_length=120)
+    color: str = Field(default="#4f46e5", pattern=r"^#[0-9a-fA-F]{6}$")
+    term: str = Field(default="Current Term", max_length=64)
+
+    @field_validator("code", "name", "professor", "term", mode="before")
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        return value.strip() if isinstance(value, str) else value
+
+
+class CourseUpdate(BaseModel):
+    code: str | None = Field(default=None, min_length=1, max_length=32)
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    professor: str | None = Field(default=None, max_length=120)
+    color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
+    term: str | None = Field(default=None, max_length=64)
+
+
+class SourceOut(BaseModel):
+    id: int
+    course_id: int
+    source_type: Literal["url", "pdf", "manual"]
+    url: str | None = None
+    filename: str | None = None
+    content_hash: str | None = None
+    last_fetched_at: str | None = None
+    last_status: str = "pending"
+    last_error: str | None = None
+    event_count: int = 0
+
+
+class CourseOut(BaseModel):
+    id: int
+    code: str
+    name: str
+    professor: str
+    color: str
+    term: str
+    created_at: str
+    event_count: int = 0
+    upcoming_count: int = 0
+    sources: list[SourceOut] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Event schemas
+# ---------------------------------------------------------------------------
+
+class ExtractedEvent(BaseModel):
+    """Schema returned by the LLM extraction step."""
+
+    title: str = Field(..., min_length=1, max_length=200)
+    event_type: EventType = "other"
+    due_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    due_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    end_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    location: str | None = Field(default=None, max_length=160)
+    weight: str | None = Field(default=None, max_length=40)
+    description: str | None = Field(default=None, max_length=1000)
+    source_url: str | None = Field(default=None, max_length=500)
+    confidence: Confidence = "medium"
+
+    @field_validator("due_time", mode="before")
+    @classmethod
+    def clean_time(cls, value: str | None) -> str | None:
+        if not value or not isinstance(value, str):
+            return None
+        value = value.strip()
+        return value if re.match(r"^\d{2}:\d{2}$", value) else None
+
+    @field_validator("end_date", mode="before")
+    @classmethod
+    def clean_end_date(cls, value: str | None) -> str | None:
+        if not value or not isinstance(value, str):
+            return None
+        value = value.strip()
+        return value if re.match(r"^\d{4}-\d{2}-\d{2}$", value) else None
+
+
+class ExtractionBatch(BaseModel):
+    course_code_hint: str | None = None
+    course_name_hint: str | None = None
+    professor_hint: str | None = None
+    events: list[ExtractedEvent] = Field(default_factory=list)
+
+
+class EventCreate(BaseModel):
+    course_id: int
+    title: str = Field(..., min_length=1, max_length=200)
+    event_type: EventType = "other"
+    due_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    due_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    end_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    location: str | None = Field(default=None, max_length=160)
+    weight: str | None = Field(default=None, max_length=40)
+    description: str | None = Field(default=None, max_length=1000)
+    source_url: str | None = Field(default=None, max_length=500)
+    confidence: Confidence = "high"
+    review_status: ReviewStatus = "approved"
+
+
+class EventOut(BaseModel):
+    id: int
+    course_id: int
+    source_id: int | None = None
+    course_code: str
+    course_name: str
+    course_color: str
+    professor: str
+    title: str
+    event_type: EventType
+    due_date: str
+    due_time: str | None = None
+    end_date: str | None = None
+    location: str | None = None
+    weight: str | None = None
+    description: str | None = None
+    source_url: str | None = None
+    confidence: Confidence
+    review_status: ReviewStatus
+    created_at: str
+    updated_at: str
+
+
+# ---------------------------------------------------------------------------
+# Ingestion & status schemas
+# ---------------------------------------------------------------------------
+
+class UrlIngestRequest(BaseModel):
+    course_id: int | None = None
+    course_code: str | None = Field(default=None, max_length=32)
+    course_name: str | None = Field(default=None, max_length=120)
+    professor: str = Field(default="", max_length=120)
+    color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
+    term: str = Field(default="Current Term", max_length=64)
+    urls: list[str] = Field(..., min_length=1, max_length=10)
+    follow_links: bool = True
+    max_linked_pages: int = Field(default=6, ge=0, le=12)
+
+
+class IngestResponse(BaseModel):
+    course: CourseOut
+    pages_fetched: int
+    pdfs_parsed: int
+    events_added: int
+    events_skipped_duplicate: int
+    discovered_urls: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    llm_provider_used: str | None = None
+
+
+class StatusResponse(BaseModel):
+    llm_configured: bool
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    total_courses: int
+    total_events: int
+    upcoming_exams: int
+    due_this_week: int
