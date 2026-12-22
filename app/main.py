@@ -2,31 +2,59 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 import sqlite3
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from app.change_detector import reconcile_course_events
 from app.config import Settings, get_settings
 from app.database import Database
 from app.demo_data import seed_demo_term
-from app.extractor import LLMExtractor
+from app.extractor import (
+    LLMExtractor,
+    LLMOverride,
+    _parse_batch_safely,
+    build_standalone_prompt,
+)
 from app.ics_export import events_to_ics, safe_ics_filename
 from app.schemas import (
+    BatchUrlIngestRequest,
+    BatchUrlIngestResponse,
+    BatchUrlItemResult,
     CourseCreate,
     CourseOut,
+    CourseRecheckResult,
     CourseUpdate,
+    EventChangeOut,
     EventCreate,
     EventOut,
     EventUpdate,
     IngestResponse,
+    JsonIngestRequest,
+    LlmTestResponse,
+    PromptBuildRequest,
+    PromptBuildResponse,
+    RecheckAllResponse,
     StatusResponse,
     UrlIngestRequest,
 )
-from app.scraper import FetchedDocument, crawl_course_urls, extract_pdf_text, sha256_text
+from app.scraper import (
+    FetchedDocument,
+    crawl_course_urls,
+    extract_pdf_text,
+    sha256_text,
+    validate_safe_url,
+)
+
+logger = logging.getLogger("schedule_max")
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -41,15 +69,183 @@ def _derive_course_label_from_url(url: str) -> tuple[str, str]:
     return code, name
 
 
+def _extract_llm_override(request: Request) -> LLMOverride | None:
+    """Read optional BYOK LLM credentials from request headers (never stored or logged)."""
+    api_key = (request.headers.get("x-llm-api-key") or "").strip()
+    if not api_key:
+        return None
+    provider = (request.headers.get("x-llm-provider") or "gemini").strip().lower()
+    if provider not in ("gemini", "openai"):
+        raise HTTPException(status_code=400, detail=f"Unsupported X-LLM-Provider: {provider}")
+    model = (request.headers.get("x-llm-model") or "").strip() or None
+    base_url = (request.headers.get("x-llm-base-url") or "").strip() or None
+    if base_url:
+        if provider != "openai":
+            base_url = None
+        else:
+            try:
+                base_url = validate_safe_url(base_url)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid LLM Base URL: {exc}") from exc
+    return LLMOverride(provider=provider, api_key=api_key, model=model, base_url=base_url)
+
+
 def create_app(settings: Settings | None = None, db: Database | None = None) -> FastAPI:
     app_settings = settings or get_settings()
     app_db = db or Database(app_settings.resolved_db_path())
     extractor = LLMExtractor(app_settings)
 
+    async def run_course_recheck(
+        course_id: int,
+        force: bool = False,
+        llm_override: LLMOverride | None = None,
+    ) -> CourseRecheckResult:
+        course = app_db.get_course(course_id)
+        if not course:
+            raise HTTPException(status_code=404, detail="Course not found.")
+
+        saved_sources = app_db.list_recheckable_sources(course_id)
+        if not saved_sources:
+            return CourseRecheckResult(
+                course_id=course_id,
+                course_code=course["code"],
+                sources_checked=0,
+                sources_unchanged=0,
+                sources_changed=0,
+                events_added=0,
+                events_updated=0,
+                changes_detected=0,
+                warnings=["No re-checkable URL sources saved for this course."],
+            )
+
+        urls = [s["url"] for s in saved_sources]
+        source_by_url = {s["url"]: s for s in saved_sources}
+        crawl = await crawl_course_urls(
+            seed_urls=urls,
+            follow_links=False,
+            max_linked_pages=0,
+            settings=app_settings,
+        )
+
+        warnings = list(crawl.warnings)
+        docs_to_extract: list[FetchedDocument] = []
+        source_id_by_url: dict[str, int] = {}
+        sources_unchanged = 0
+        sources_changed = 0
+
+        for doc in crawl.documents:
+            prev = source_by_url.get(doc.url or "")
+            if prev:
+                source_id_by_url[doc.url or ""] = prev["id"]
+                if not force and prev.get("content_hash") == doc.content_hash:
+                    app_db.update_source_fetch(prev["id"], last_status="unchanged")
+                    sources_unchanged += 1
+                    continue
+                sources_changed += 1
+                docs_to_extract.append(doc)
+            else:
+                # Redirected to a slightly different final URL
+                sources_changed += 1
+                docs_to_extract.append(doc)
+
+        events_added = 0
+        events_updated = 0
+        changes_detected = 0
+
+        if docs_to_extract:
+            active_extractor = extractor.with_override(llm_override)
+            try:
+                batch, provider_used, ext_warnings = await active_extractor.extract(
+                    documents=docs_to_extract,
+                    course_code=course["code"],
+                    course_name=course["name"],
+                )
+            except (RuntimeError, ValueError) as exc:
+                for doc in docs_to_extract:
+                    prev = source_by_url.get(doc.url or "")
+                    if prev:
+                        app_db.update_source_fetch(prev["id"], last_status="error", last_error=str(exc)[:300])
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+            warnings.extend(ext_warnings)
+
+            for doc in docs_to_extract:
+                prev = source_by_url.get(doc.url or "")
+                status_label = "updated" if provider_used else "no_llm_key"
+                if prev:
+                    app_db.update_source_fetch(
+                        prev["id"],
+                        last_status=status_label,
+                        content_hash=doc.content_hash,
+                        raw_excerpt=doc.content[:2000],
+                    )
+                else:
+                    sid = app_db.record_source(
+                        course_id=course_id,
+                        source_type=doc.source_type,
+                        url=doc.url,
+                        filename=doc.filename,
+                        content_hash=doc.content_hash,
+                        last_status=status_label,
+                        raw_excerpt=doc.content[:2000],
+                    )
+                    if doc.url:
+                        source_id_by_url[doc.url] = sid
+
+            if batch.events:
+                default_sid = next(iter(source_id_by_url.values()), None)
+                rec = reconcile_course_events(
+                    db=app_db,
+                    course_id=course_id,
+                    extracted_events=[ev.model_dump() for ev in batch.events],
+                    source_id_by_url=source_id_by_url,
+                    default_source_id=default_sid,
+                )
+                events_added = rec.events_added
+                events_updated = rec.events_updated
+                changes_detected = rec.changes_detected
+
+        return CourseRecheckResult(
+            course_id=course_id,
+            course_code=course["code"],
+            sources_checked=len(saved_sources),
+            sources_unchanged=sources_unchanged,
+            sources_changed=sources_changed,
+            events_added=events_added,
+            events_updated=events_updated,
+            changes_detected=changes_detected,
+            warnings=warnings,
+        )
+
+    async def _recheck_loop(interval_seconds: float) -> None:
+        while True:
+            await asyncio.sleep(interval_seconds)
+            for course in app_db.list_courses():
+                try:
+                    await run_course_recheck(course["id"], force=False)
+                except Exception as exc:
+                    logger.warning("Auto re-check failed for %s: %s", course["code"], exc)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        bg_task: asyncio.Task | None = None
+        if app_settings.auto_recheck_hours and app_settings.auto_recheck_hours > 0:
+            interval = max(60.0, app_settings.auto_recheck_hours * 3600.0)
+            bg_task = asyncio.create_task(_recheck_loop(interval))
+            logger.info("Scheduled auto re-check every %.2f hour(s).", app_settings.auto_recheck_hours)
+        try:
+            yield
+        finally:
+            if bg_task:
+                bg_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await bg_task
+
     app = FastAPI(
         title="Schedule Max",
         description="Consolidate course schedules, exams, and assignments from professor websites and syllabus PDFs.",
         version="0.1.0",
+        lifespan=lifespan,
     )
 
     app.state.settings = app_settings
@@ -74,6 +270,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             llm_configured=provider is not None,
             llm_provider=provider,
             llm_model=extractor.model_name,
+            auto_recheck_hours=app_settings.auto_recheck_hours,
             **stats,
         )
 
@@ -262,8 +459,10 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     # Ingestion: URLs (with shallow crawling + linked PDFs)
     # ------------------------------------------------------------------
 
-    @app.post("/api/ingest/urls", response_model=IngestResponse)
-    async def ingest_urls(payload: UrlIngestRequest) -> IngestResponse:
+    async def _ingest_urls_for_course(
+        payload: UrlIngestRequest,
+        active_extractor: LLMExtractor,
+    ) -> IngestResponse:
         crawl = await crawl_course_urls(
             seed_urls=payload.urls,
             follow_links=payload.follow_links,
@@ -273,7 +472,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
 
         warnings = list(crawl.warnings)
         try:
-            batch, provider_used, ext_warnings = await extractor.extract(
+            batch, provider_used, ext_warnings = await active_extractor.extract(
                 documents=crawl.documents,
                 course_code=payload.course_code,
                 course_name=payload.course_name,
@@ -357,12 +556,90 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             llm_provider_used=provider_used,
         )
 
+    @app.post("/api/ingest/urls", response_model=IngestResponse)
+    async def ingest_urls(request: Request, payload: UrlIngestRequest) -> IngestResponse:
+        active_extractor = extractor.with_override(_extract_llm_override(request))
+        return await _ingest_urls_for_course(payload, active_extractor)
+
+    @app.post("/api/ingest/batch", response_model=BatchUrlIngestResponse)
+    async def ingest_batch_urls(
+        request: Request,
+        payload: BatchUrlIngestRequest,
+    ) -> BatchUrlIngestResponse:
+        active_extractor = extractor.with_override(_extract_llm_override(request))
+        if not active_extractor.provider:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Group import requires an AI API key. Add your own key in Settings "
+                    "(top right) or use the AI Prompt tab for zero-key imports."
+                ),
+            )
+
+        # Preserve order while trimming blanks & deduplicating
+        seen: set[str] = set()
+        clean_urls: list[str] = []
+        for raw in payload.urls:
+            u = raw.strip()
+            if u and u not in seen:
+                seen.add(u)
+                clean_urls.append(u)
+
+        if not clean_urls:
+            raise HTTPException(status_code=400, detail="Please enter at least one valid URL.")
+
+        results: list[BatchUrlItemResult] = []
+        courses_created = 0
+        succeeded = 0
+        failed = 0
+        total_events_added = 0
+
+        for url in clean_urls:
+            item_payload = UrlIngestRequest(
+                urls=[url],
+                term=payload.term,
+                follow_links=payload.follow_links,
+                max_linked_pages=payload.max_linked_pages,
+            )
+            try:
+                res = await _ingest_urls_for_course(item_payload, active_extractor)
+                results.append(
+                    BatchUrlItemResult(
+                        url=url,
+                        ok=True,
+                        course=res.course,
+                        pages_fetched=res.pages_fetched,
+                        pdfs_parsed=res.pdfs_parsed,
+                        events_added=res.events_added,
+                        events_skipped_duplicate=res.events_skipped_duplicate,
+                        warnings=res.warnings,
+                    )
+                )
+                courses_created += 1
+                succeeded += 1
+                total_events_added += res.events_added
+            except HTTPException as exc:
+                failed += 1
+                results.append(BatchUrlItemResult(url=url, ok=False, error=str(exc.detail)))
+            except Exception as exc:
+                failed += 1
+                results.append(BatchUrlItemResult(url=url, ok=False, error=str(exc)))
+
+        return BatchUrlIngestResponse(
+            courses_created=courses_created,
+            succeeded=succeeded,
+            failed=failed,
+            total_events_added=total_events_added,
+            results=results,
+        )
+
     # ------------------------------------------------------------------
     # Ingestion: PDF upload
     # ------------------------------------------------------------------
 
     @app.post("/api/ingest/pdf", response_model=IngestResponse)
     async def ingest_pdf(
+        request: Request,
         file: UploadFile = File(...),
         course_id: int | None = Form(default=None),
         course_code: str | None = Form(default=None),
@@ -371,6 +648,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         color: str | None = Form(default=None),
         term: str = Form(default="Current Term"),
     ) -> IngestResponse:
+        active_extractor = extractor.with_override(_extract_llm_override(request))
         filename = file.filename or "syllabus.pdf"
         if not filename.lower().endswith(".pdf"):
             raise HTTPException(status_code=400, detail="Only PDF files are supported.")
@@ -395,7 +673,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         )
 
         try:
-            batch, provider_used, warnings = await extractor.extract(
+            batch, provider_used, warnings = await active_extractor.extract(
                 documents=[doc],
                 course_code=course_code,
                 course_name=course_name,
@@ -452,6 +730,237 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             warnings=warnings,
             llm_provider_used=provider_used,
         )
+
+    # ------------------------------------------------------------------
+    # BYOK test + Zero-key Copy Prompt / Paste JSON mode
+    # ------------------------------------------------------------------
+
+    @app.post("/api/llm/test", response_model=LlmTestResponse)
+    async def test_llm_key(request: Request) -> LlmTestResponse:
+        active_extractor = extractor.with_override(_extract_llm_override(request))
+        try:
+            provider, model = await active_extractor.test_connection()
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return LlmTestResponse(
+            ok=True,
+            provider=provider,
+            model=model,
+            message=f"Connected to {provider} ({model}) successfully.",
+        )
+
+    @app.post("/api/prompt/build", response_model=PromptBuildResponse)
+    async def build_prompt_from_urls(payload: PromptBuildRequest) -> PromptBuildResponse:
+        crawl = await crawl_course_urls(
+            seed_urls=payload.urls,
+            follow_links=payload.follow_links,
+            max_linked_pages=payload.max_linked_pages,
+            settings=app_settings,
+        )
+        if not crawl.documents:
+            raise HTTPException(
+                status_code=400,
+                detail="; ".join(crawl.warnings) if crawl.warnings else "No readable content found at the provided URL(s).",
+            )
+        prompt = build_standalone_prompt(
+            documents=crawl.documents,
+            course_code=payload.course_code,
+            course_name=payload.course_name,
+        )
+        return PromptBuildResponse(
+            prompt=prompt,
+            pages_fetched=crawl.pages_fetched,
+            pdfs_parsed=crawl.pdfs_parsed,
+            discovered_urls=crawl.discovered_urls,
+            source_urls=[d.url for d in crawl.documents if d.url],
+            warnings=crawl.warnings,
+            char_count=len(prompt),
+        )
+
+    @app.post("/api/prompt/build-pdf", response_model=PromptBuildResponse)
+    async def build_prompt_from_pdf(
+        file: UploadFile = File(...),
+        course_code: str | None = Form(default=None),
+        course_name: str | None = Form(default=None),
+    ) -> PromptBuildResponse:
+        filename = file.filename or "syllabus.pdf"
+        if not filename.lower().endswith(".pdf"):
+            raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+        raw_bytes = await file.read()
+        if len(raw_bytes) > app_settings.scraper_max_upload_bytes:
+            raise HTTPException(status_code=413, detail="PDF exceeds 10 MB upload limit.")
+        try:
+            text = extract_pdf_text(raw_bytes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        doc = FetchedDocument(
+            source_type="pdf",
+            url=None,
+            filename=filename,
+            title=filename,
+            content=text,
+            content_hash=sha256_text(text),
+            is_pdf=True,
+        )
+        prompt = build_standalone_prompt(
+            documents=[doc],
+            course_code=course_code,
+            course_name=course_name,
+        )
+        return PromptBuildResponse(
+            prompt=prompt,
+            pages_fetched=0,
+            pdfs_parsed=1,
+            discovered_urls=[],
+            source_urls=[],
+            warnings=[],
+            char_count=len(prompt),
+        )
+
+    @app.post("/api/ingest/json", response_model=IngestResponse)
+    async def ingest_pasted_json(payload: JsonIngestRequest) -> IngestResponse:
+        default_url = payload.source_urls[0] if payload.source_urls else None
+        try:
+            batch, warnings = _parse_batch_safely(payload.raw_json, default_url=default_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if payload.course_id is not None:
+            course = app_db.get_course(payload.course_id)
+            if not course:
+                raise HTTPException(status_code=404, detail="Target course not found.")
+        else:
+            fallback_code, fallback_name = (
+                _derive_course_label_from_url(default_url)
+                if default_url
+                else ("COURSE", "Imported Course")
+            )
+            code = (payload.course_code or batch.course_code_hint or fallback_code).strip()
+            name = (payload.course_name or batch.course_name_hint or fallback_name).strip()
+            prof = (payload.professor or batch.professor_hint or "").strip()
+            course = app_db.create_course(
+                code=code,
+                name=name,
+                professor=prof,
+                color=payload.color,
+                term=payload.term,
+            )
+
+        primary_source_id: int | None = None
+        if payload.source_urls:
+            for url in payload.source_urls:
+                sid = app_db.record_source(
+                    course_id=course["id"],
+                    source_type="url",
+                    url=url,
+                    last_status="prompt_import",
+                )
+                if primary_source_id is None:
+                    primary_source_id = sid
+        else:
+            primary_source_id = app_db.record_source(
+                course_id=course["id"],
+                source_type="manual",
+                last_status="prompt_import",
+            )
+
+        events_added = 0
+        events_skipped = 0
+        if batch.events:
+            items = [
+                {
+                    **ev.model_dump(),
+                    "review_status": "approved" if ev.confidence == "high" else "needs_review",
+                }
+                for ev in batch.events
+            ]
+            events_added, events_skipped = app_db.insert_events(
+                course["id"], items, source_id=primary_source_id
+            )
+
+        refreshed_course = app_db.get_course(course["id"])
+        return IngestResponse(
+            course=CourseOut.model_validate(refreshed_course),
+            pages_fetched=0,
+            pdfs_parsed=0,
+            events_added=events_added,
+            events_skipped_duplicate=events_skipped,
+            discovered_urls=[],
+            warnings=warnings,
+            llm_provider_used="manual_json",
+        )
+
+    # ------------------------------------------------------------------
+    # Re-check & deadline change detection (Phase D)
+    # ------------------------------------------------------------------
+
+    @app.post("/api/courses/{course_id}/recheck", response_model=CourseRecheckResult)
+    async def recheck_course(
+        request: Request,
+        course_id: int,
+        force: bool = Query(default=False, description="Force AI re-extraction even if content hash is unchanged"),
+    ) -> CourseRecheckResult:
+        return await run_course_recheck(
+            course_id, force=force, llm_override=_extract_llm_override(request)
+        )
+
+    @app.post("/api/recheck-all", response_model=RecheckAllResponse)
+    async def recheck_all(
+        request: Request,
+        force: bool = Query(default=False),
+    ) -> RecheckAllResponse:
+        llm_override = _extract_llm_override(request)
+        courses = app_db.list_courses()
+        results: list[CourseRecheckResult] = []
+        for course in courses:
+            if not app_db.list_recheckable_sources(course["id"]):
+                continue
+            try:
+                res = await run_course_recheck(course["id"], force=force, llm_override=llm_override)
+            except HTTPException as exc:
+                res = CourseRecheckResult(
+                    course_id=course["id"],
+                    course_code=course["code"],
+                    sources_checked=0,
+                    sources_unchanged=0,
+                    sources_changed=0,
+                    events_added=0,
+                    events_updated=0,
+                    changes_detected=0,
+                    warnings=[str(exc.detail)],
+                )
+            results.append(res)
+
+        return RecheckAllResponse(
+            courses_checked=len(results),
+            total_sources_checked=sum(r.sources_checked for r in results),
+            total_sources_unchanged=sum(r.sources_unchanged for r in results),
+            total_sources_changed=sum(r.sources_changed for r in results),
+            total_events_added=sum(r.events_added for r in results),
+            total_events_updated=sum(r.events_updated for r in results),
+            total_changes_detected=sum(r.changes_detected for r in results),
+            results=results,
+        )
+
+    @app.get("/api/changes", response_model=list[EventChangeOut])
+    async def list_changes(
+        course_id: int | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> list[dict]:
+        return app_db.list_event_changes(course_id=course_id, limit=limit)
+
+    @app.get("/api/events/{event_id}/changes", response_model=list[EventChangeOut])
+    async def list_single_event_changes(event_id: int) -> list[dict]:
+        if not app_db.get_event(event_id):
+            raise HTTPException(status_code=404, detail="Event not found.")
+        return app_db.list_event_changes(event_id=event_id, limit=50)
+
+    @app.delete("/api/changes/{change_id}")
+    async def dismiss_change(change_id: int) -> dict:
+        if not app_db.delete_event_change(change_id):
+            raise HTTPException(status_code=404, detail="Change record not found.")
+        return {"deleted": True, "change_id": change_id}
 
     # ------------------------------------------------------------------
     # Demo & utility routes

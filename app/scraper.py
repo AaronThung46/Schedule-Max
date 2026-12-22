@@ -16,10 +16,27 @@ from pypdf import PdfReader
 
 from app.config import Settings
 
-RELEVANT_LINK_KEYWORDS = (
+NOISE_LINK_PATTERNS = (
+    r"[-_/](?:sol|soln|solution|solutions|ans|answer|answers|key|rubric)\b",
+    r"\b(?:solutions?|answer\s+key|rubric|practice\s+exam|sample\s+exam|old\s+exam)\b",
+    r"[-_/](?:slides?|lec|lecture|reading|notes|handout)\d*[-_./]",
+    r"\b(?:lecture\s+slides|reading\s+list)\b",
+)
+
+HIGH_VALUE_KEYWORDS = (
     "syllabus",
     "schedule",
     "calendar",
+    "outline",
+    "dates",
+    "deadline",
+    "timeline",
+    "grading",
+    "course info",
+)
+
+RELEVANT_LINK_KEYWORDS = (
+    *HIGH_VALUE_KEYWORDS,
     "homework",
     "hw",
     "assignment",
@@ -31,12 +48,6 @@ RELEVANT_LINK_KEYWORDS = (
     "quiz",
     "project",
     "lab",
-    "outline",
-    "dates",
-    "deadline",
-    "timeline",
-    "grading",
-    "course info",
 )
 
 IGNORED_EXTENSIONS = (
@@ -276,17 +287,30 @@ def discover_relevant_links(html: str, base_url: str, max_links: int = 6) -> lis
         is_pdf = path_lower.endswith(".pdf")
         same_host = (parsed.hostname or "").lower() == base_host
 
+        # Skip solution sheets, answer keys, lecture slides, and practice exams
+        if any(re.search(pat, combined) for pat in NOISE_LINK_PATTERNS):
+            continue
+
         score = 0
+        has_high_value = False
         for kw in RELEVANT_LINK_KEYWORDS:
             if kw in combined:
-                score += 3 if kw in ("syllabus", "schedule", "calendar", "exam", "final") else 1
-        if is_pdf:
+                if kw in HIGH_VALUE_KEYWORDS or kw in ("exam", "final"):
+                    score += 4 if kw in HIGH_VALUE_KEYWORDS else 3
+                    if kw in HIGH_VALUE_KEYWORDS:
+                        has_high_value = True
+                else:
+                    score += 1
+        # Only boost PDFs that actually look like a syllabus/schedule/calendar
+        if is_pdf and has_high_value:
             score += 4
+        elif is_pdf and score >= 1:
+            score += 1
         if same_host:
             score += 1
 
-        # Require keyword match or PDF link on same host
-        if score >= 3 and (same_host or is_pdf):
+        # Require keyword match (PDF alone is not enough)
+        if score >= 3 and (same_host or (is_pdf and has_high_value)):
             seen.add(abs_url)
             candidates.append((score, abs_url))
 

@@ -7,6 +7,8 @@ import json
 import re
 from datetime import date
 
+from dataclasses import dataclass
+
 import httpx
 from pydantic import ValidationError
 
@@ -46,6 +48,7 @@ Rules:
 - Do NOT invent dates. If a date is genuinely ambiguous, set confidence to 'low' or omit if no date exists.
 - Classify clearly: midterms/finals/tests -> 'exam'; homework/pset/lab report/problem set -> 'hw'; quiz/reading check -> 'quiz'; paper/essay/project/poster/presentation -> 'project'.
 - Keep titles concise and clean (under 80 characters).
+- Escape double quotes inside JSON string values (or write `8.5x11 in` instead of `8.5x11"`), and output plain URLs rather than Markdown links.
 - Deduplicate events mentioned on multiple pages.
 """
 
@@ -132,6 +135,41 @@ def _remove_trailing_commas(text: str) -> str:
     return re.sub(r",\s*([}\]])", r"\1", text)
 
 
+def _repair_unescaped_quotes(text: str) -> str:
+    """Escape stray double quotes inside JSON string values (e.g. `8.5x11\"`)."""
+    out: list[str] = []
+    in_string = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and in_string and i + 1 < n:
+            out.append(ch)
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            if not in_string:
+                in_string = True
+                out.append(ch)
+            else:
+                # Look ahead to next non-whitespace char: if it's a valid JSON string
+                # terminator (:, ,, }, ]), close the string; otherwise escape the quote.
+                j = i + 1
+                while j < n and text[j] in " \t\r\n":
+                    j += 1
+                if j >= n or text[j] in (":", ",", "}", "]"):
+                    in_string = False
+                    out.append(ch)
+                else:
+                    out.append('\\"')
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _salvage_event_objects(text: str) -> tuple[list[dict], dict[str, str | None]]:
     """Salvage complete event JSON objects from partially malformed/truncated output."""
     hints: dict[str, str | None] = {
@@ -173,11 +211,21 @@ def _parse_batch_safely(raw_json: str, default_url: str | None = None) -> tuple[
     data: dict | None = None
     last_error: json.JSONDecodeError | None = None
 
-    candidates = [cleaned, _remove_trailing_commas(cleaned)]
+    candidates = [
+        cleaned,
+        _remove_trailing_commas(cleaned),
+        _remove_trailing_commas(_repair_unescaped_quotes(cleaned)),
+    ]
     brace_match = re.search(r"\{[\s\S]*\}", cleaned)
     if brace_match:
         inner = brace_match.group(0)
-        candidates.extend([inner, _remove_trailing_commas(inner)])
+        candidates.extend(
+            [
+                inner,
+                _remove_trailing_commas(inner),
+                _remove_trailing_commas(_repair_unescaped_quotes(inner)),
+            ]
+        )
 
     for candidate in candidates:
         try:
@@ -221,6 +269,26 @@ def _parse_batch_safely(raw_json: str, default_url: str | None = None) -> tuple[
     return batch, warnings
 
 
+def build_standalone_prompt(
+    documents: list[FetchedDocument],
+    course_code: str | None = None,
+    course_name: str | None = None,
+) -> str:
+    """Build a self-contained prompt users can copy into ChatGPT, Gemini, or Claude."""
+    user_prompt = _build_user_prompt(documents, course_code=course_code, course_name=course_name)
+    return f"{SYSTEM_PROMPT.strip()}\n\n{user_prompt}"
+
+
+@dataclass(frozen=True)
+class LLMOverride:
+    """Per-request BYOK credentials supplied via HTTP headers (never persisted or logged)."""
+
+    provider: str  # "gemini" | "openai"
+    api_key: str
+    model: str | None = None
+    base_url: str | None = None
+
+
 class LLMExtractor:
     """Calls Gemini or an OpenAI-compatible API to extract structured schedule events."""
 
@@ -239,6 +307,73 @@ class LLMExtractor:
             return self.settings.openai_model
         return None
 
+    def with_override(self, override: LLMOverride | None) -> LLMExtractor:
+        """Return a request-scoped extractor using BYOK headers if provided."""
+        if override is None:
+            return self
+        provider = override.provider.strip().lower()
+        api_key = override.api_key.strip()
+        if not api_key:
+            return self
+        if provider == "gemini":
+            scoped = self.settings.model_copy(
+                update={
+                    "llm_provider": "gemini",
+                    "gemini_api_key": api_key,
+                    "gemini_model": (override.model or self.settings.gemini_model).strip(),
+                }
+            )
+            return LLMExtractor(scoped)
+        if provider == "openai":
+            scoped = self.settings.model_copy(
+                update={
+                    "llm_provider": "openai",
+                    "openai_api_key": api_key,
+                    "openai_base_url": (override.base_url or self.settings.openai_base_url).strip(),
+                    "openai_model": (override.model or self.settings.openai_model).strip(),
+                }
+            )
+            return LLMExtractor(scoped)
+        raise ValueError(f"Unsupported LLM provider: {override.provider}")
+
+    async def test_connection(self) -> tuple[str, str]:
+        """Run a minimal ping against the active LLM provider to verify key + model."""
+        provider = self.provider
+        if not provider:
+            raise ValueError("No API key provided or configured.")
+        model = self.model_name or ""
+        if provider == "gemini":
+            api_key = self.settings.gemini_api_key.strip()
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:generateContent?key={api_key}"
+            )
+            payload = {
+                "contents": [{"role": "user", "parts": [{"text": 'Reply with {"ok": true}'}]}],
+                "generationConfig": {
+                    "temperature": 0.0,
+                    "maxOutputTokens": 16,
+                    "responseMimeType": "application/json",
+                },
+            }
+            await self._post_with_retry(url, payload, provider_label=f"Gemini ({model})")
+            return provider, model
+
+        api_key = self.settings.openai_api_key.strip()
+        base_url = self.settings.openai_base_url.rstrip("/")
+        url = f"{base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        payload = {
+            "model": model,
+            "temperature": 0.0,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Reply with OK"}],
+        }
+        await self._post_with_retry(
+            url, payload, headers=headers, provider_label=f"OpenAI-compatible ({model})"
+        )
+        return provider, model
+
     async def extract(
         self,
         documents: list[FetchedDocument],
@@ -255,8 +390,8 @@ class LLMExtractor:
                 ExtractionBatch(),
                 None,
                 [
-                    "No LLM API key configured. Add GEMINI_API_KEY or OPENAI_API_KEY to your .env file "
-                    "to enable automatic date extraction from websites and PDFs."
+                    "No AI API key set. Click Settings (top right) to add your own key, "
+                    "or use the AI Prompt tab to copy/paste with ChatGPT, Gemini, or Claude."
                 ],
             )
 

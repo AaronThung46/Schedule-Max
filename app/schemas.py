@@ -122,6 +122,18 @@ class ExtractedEvent(BaseModel):
         value = value.strip()
         return value if re.match(r"^\d{4}-\d{2}-\d{2}$", value) else None
 
+    @field_validator("source_url", mode="before")
+    @classmethod
+    def clean_source_url(cls, value: str | None) -> str | None:
+        if not value or not isinstance(value, str):
+            return None
+        value = value.strip()
+        # Unwrap Markdown links produced by web chats, e.g. "[https://a](https://a)"
+        md_match = re.match(r"^\[[^\]]*\]\((https?://[^)\s]+)\)$", value)
+        if md_match:
+            return md_match.group(1)
+        return value[:500]
+
 
 class ExtractionBatch(BaseModel):
     course_code_hint: str | None = None
@@ -223,6 +235,106 @@ class IngestResponse(BaseModel):
     llm_provider_used: str | None = None
 
 
+class BatchUrlIngestRequest(BaseModel):
+    urls: list[str] = Field(..., min_length=1, max_length=12)
+    term: str = Field(default="Current Term", max_length=64)
+    follow_links: bool = True
+    max_linked_pages: int = Field(default=4, ge=0, le=12)
+
+
+class BatchUrlItemResult(BaseModel):
+    url: str
+    ok: bool
+    course: CourseOut | None = None
+    pages_fetched: int = 0
+    pdfs_parsed: int = 0
+    events_added: int = 0
+    events_skipped_duplicate: int = 0
+    warnings: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
+class BatchUrlIngestResponse(BaseModel):
+    courses_created: int
+    succeeded: int
+    failed: int
+    total_events_added: int
+    results: list[BatchUrlItemResult] = Field(default_factory=list)
+
+
+class EventChangeOut(BaseModel):
+    id: int
+    event_id: int
+    course_id: int
+    course_code: str
+    course_color: str
+    event_title: str
+    event_type: EventType
+    field_name: str
+    old_value: str | None = None
+    new_value: str | None = None
+    detected_at: str
+
+
+class CourseRecheckResult(BaseModel):
+    course_id: int
+    course_code: str
+    sources_checked: int
+    sources_unchanged: int
+    sources_changed: int
+    events_added: int
+    events_updated: int
+    changes_detected: int
+    warnings: list[str] = Field(default_factory=list)
+
+
+class RecheckAllResponse(BaseModel):
+    courses_checked: int
+    total_sources_checked: int
+    total_sources_unchanged: int
+    total_sources_changed: int
+    total_events_added: int
+    total_events_updated: int
+    total_changes_detected: int
+    results: list[CourseRecheckResult] = Field(default_factory=list)
+
+
+class PromptBuildRequest(BaseModel):
+    urls: list[str] = Field(..., min_length=1, max_length=10)
+    follow_links: bool = True
+    max_linked_pages: int = Field(default=6, ge=0, le=12)
+    course_code: str | None = Field(default=None, max_length=32)
+    course_name: str | None = Field(default=None, max_length=120)
+
+
+class PromptBuildResponse(BaseModel):
+    prompt: str
+    pages_fetched: int
+    pdfs_parsed: int
+    discovered_urls: list[str] = Field(default_factory=list)
+    source_urls: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    char_count: int
+
+
+class JsonIngestRequest(BaseModel):
+    course_id: int | None = None
+    course_code: str | None = Field(default=None, max_length=32)
+    course_name: str | None = Field(default=None, max_length=120)
+    professor: str = Field(default="", max_length=120)
+    color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
+    term: str = Field(default="Current Term", max_length=64)
+    source_urls: list[str] = Field(default_factory=list)
+    raw_json: str = Field(..., min_length=2)
+
+
+class LlmTestResponse(BaseModel):
+    ok: bool
+    provider: str
+    model: str
+    message: str
+
+
 class StatusResponse(BaseModel):
     llm_configured: bool
     llm_provider: str | None = None
@@ -232,3 +344,5 @@ class StatusResponse(BaseModel):
     upcoming_exams: int
     due_this_week: int
     needs_review_count: int = 0
+    recent_changes_count: int = 0
+    auto_recheck_hours: float = 0.0

@@ -1,9 +1,83 @@
 /* Schedule Max — Consolidated Calendar & Agenda Frontend */
 
+const BYOK_STORAGE_KEY = "schedule-max-byok";
+
+const BYOK_PRESETS = {
+  gemini: {
+    provider: "gemini",
+    model: "gemini-3.5-flash",
+    baseUrl: "",
+    helpHtml:
+      'Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a>',
+  },
+  openai: {
+    provider: "openai",
+    model: "gpt-4o-mini",
+    baseUrl: "https://api.openai.com/v1",
+    helpHtml:
+      'Create a key at <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">platform.openai.com/api-keys</a>',
+  },
+  groq: {
+    provider: "openai",
+    model: "llama-3.3-70b-versatile",
+    baseUrl: "https://api.groq.com/openai/v1",
+    helpHtml:
+      'Get a free key at <a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">console.groq.com/keys</a>',
+  },
+  openrouter: {
+    provider: "openai",
+    model: "google/gemini-3.5-flash",
+    baseUrl: "https://openrouter.ai/api/v1",
+    helpHtml:
+      'Create a key at <a href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">openrouter.ai/keys</a>',
+  },
+  custom: {
+    provider: "openai",
+    model: "",
+    baseUrl: "",
+    helpHtml: "Enter any public OpenAI-compatible <code>/v1</code> base URL and model name.",
+  },
+};
+
+function loadByokConfig() {
+  try {
+    const raw = localStorage.getItem(BYOK_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.apiKey && parsed.apiKey.trim()) return parsed;
+  } catch {
+    // ignore corrupt storage
+  }
+  return null;
+}
+
+function saveByokConfig(cfg) {
+  if (!cfg || !cfg.apiKey || !cfg.apiKey.trim()) {
+    localStorage.removeItem(BYOK_STORAGE_KEY);
+  } else {
+    localStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify(cfg));
+  }
+}
+
+function getByokHeaders(overrideCfg = undefined) {
+  const cfg = overrideCfg === undefined ? loadByokConfig() : overrideCfg;
+  if (!cfg || !cfg.apiKey || !cfg.apiKey.trim()) return {};
+  const headers = {
+    "X-LLM-Provider": cfg.provider || "gemini",
+    "X-LLM-Api-Key": cfg.apiKey.trim(),
+  };
+  if (cfg.model && cfg.model.trim()) headers["X-LLM-Model"] = cfg.model.trim();
+  if (cfg.provider === "openai" && cfg.baseUrl && cfg.baseUrl.trim()) {
+    headers["X-LLM-Base-Url"] = cfg.baseUrl.trim();
+  }
+  return headers;
+}
+
 const state = {
   courses: [],
   events: [],
   dismissedEvents: [],
+  changes: [],
   status: null,
   view: "month", // "month" | "week" | "agenda" | "review"
   anchorDate: new Date(),
@@ -13,6 +87,14 @@ const state = {
   selectedEvent: null,
   drawerEditing: false,
   bannerDismissed: false,
+  lastPromptSourceUrls: [],
+};
+
+const FIELD_LABELS = {
+  due_date: "Date",
+  due_time: "Time",
+  location: "Location",
+  weight: "Weight",
 };
 
 const TYPE_LABELS = {
@@ -137,11 +219,13 @@ function showToast(message, kind = "info") {
 // ---------------------------------------------------------------------------
 
 async function apiJson(url, options = {}) {
+  const byokHeaders = getByokHeaders();
+  const baseHeaders = options.body && !(options.body instanceof FormData)
+    ? { "Content-Type": "application/json", ...byokHeaders, ...(options.headers || {}) }
+    : { ...byokHeaders, ...(options.headers || {}) };
   const resp = await fetch(url, {
-    headers: options.body && !(options.body instanceof FormData)
-      ? { "Content-Type": "application/json", ...(options.headers || {}) }
-      : options.headers,
     ...options,
+    headers: baseHeaders,
   });
   let data = null;
   const ct = resp.headers.get("content-type") || "";
@@ -156,10 +240,11 @@ async function apiJson(url, options = {}) {
 }
 
 async function refreshAll() {
-  const [status, courses, allEvents] = await Promise.all([
+  const [status, courses, allEvents, changes] = await Promise.all([
     apiJson("/api/status"),
     apiJson("/api/courses"),
     apiJson("/api/events?include_dismissed=true"),
+    apiJson("/api/changes?limit=50"),
   ]);
 
   const previousCourseIds = new Set(state.courses.map((c) => c.id));
@@ -167,6 +252,7 @@ async function refreshAll() {
   state.courses = courses;
   state.events = allEvents.filter((ev) => ev.review_status !== "dismissed");
   state.dismissedEvents = allEvents.filter((ev) => ev.review_status === "dismissed");
+  state.changes = changes;
 
   // Auto-select newly added courses
   for (const c of courses) {
@@ -228,19 +314,27 @@ function renderStatus() {
   const pill = document.getElementById("llmStatusPill");
   const label = pill.querySelector(".status-label");
   pill.classList.remove("ready", "missing");
-  if (s.llm_configured) {
+  const byok = loadByokConfig();
+  const aiReady = Boolean(byok || s.llm_configured);
+
+  if (byok) {
+    pill.classList.add("ready");
+    label.textContent = `AI: ${byok.preset || byok.provider} (BYOK)`;
+    pill.title = `Using your browser API key (${byok.model || byok.provider}). Click to edit.`;
+  } else if (s.llm_configured) {
     pill.classList.add("ready");
     label.textContent = `AI: ${s.llm_provider}`;
-    pill.title = `Active extractor: ${s.llm_provider} (${s.llm_model})`;
+    pill.title = `Using server extractor: ${s.llm_provider} (${s.llm_model}). Click to override.`;
   } else {
     pill.classList.add("missing");
-    label.textContent = "AI key needed";
-    pill.title = "Add GEMINI_API_KEY or OPENAI_API_KEY to .env for auto-scraping.";
+    label.textContent = "Add AI key";
+    pill.title = "Click to add your own API key (or use the AI Prompt tab).";
   }
 
   const banner = document.getElementById("llmBanner");
-  banner.classList.toggle("hidden", s.llm_configured || state.bannerDismissed);
+  banner.classList.toggle("hidden", aiReady || state.bannerDismissed);
 
+  document.getElementById("recheckAllBtn").classList.toggle("hidden", s.total_courses === 0);
   document.getElementById("clearAllBtn").classList.toggle("hidden", s.total_courses === 0);
 }
 
@@ -271,6 +365,13 @@ function renderSidebar() {
             ${profLine}
           </div>
           <div class="course-actions">
+            <button class="course-action-btn" data-recheck-course="${c.id}" title="Re-check ${escapeHtml(c.code)} for deadline changes" aria-label="Re-check ${escapeHtml(c.code)}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <polyline points="1 20 1 14 7 14"></polyline>
+                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+              </svg>
+            </button>
             <button class="course-action-btn" data-export-course="${c.id}" title="Export ${escapeHtml(c.code)} as .ics" aria-label="Export ${escapeHtml(c.code)} as .ics">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
@@ -301,6 +402,34 @@ function renderSidebar() {
       else state.visibleCourseIds.add(id);
       renderSidebar();
       renderActiveView();
+    });
+  });
+
+  listEl.querySelectorAll("[data-recheck-course]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const id = Number(btn.dataset.recheckCourse);
+      const course = state.courses.find((c) => c.id === id);
+      btn.disabled = true;
+      showToast(`Re-checking ${course ? course.code : "course"}…`);
+      try {
+        const res = await apiJson(`/api/courses/${id}/recheck`, { method: "POST" });
+        if (res.sources_checked === 0) {
+          showToast(res.warnings[0] || "No saved URL sources to re-check.", "info");
+        } else if (res.changes_detected > 0 || res.events_added > 0) {
+          showToast(
+            `${res.course_code}: ${res.changes_detected} change(s), ${res.events_added} new event(s)`,
+            "success"
+          );
+        } else {
+          showToast(`${res.course_code}: No changes detected (${res.sources_unchanged} unchanged)`, "success");
+        }
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+      }
     });
   });
 
@@ -341,6 +470,7 @@ function renderCourseDropdowns() {
   const pdfSel = document.getElementById("pdfCourseSelect");
   const manSel = document.getElementById("manualCourseSelect");
   const editSel = document.getElementById("editEventCourse");
+  const jsonSel = document.getElementById("jsonCourseSelect");
 
   const optionsHtml = state.courses
     .map((c) => `<option value="${c.id}">${escapeHtml(c.code)} — ${escapeHtml(c.name)}</option>`)
@@ -350,16 +480,19 @@ function renderCourseDropdowns() {
   const prevPdf = pdfSel.value;
   const prevMan = manSel.value;
   const prevEdit = editSel ? editSel.value : "";
+  const prevJson = jsonSel ? jsonSel.value : "";
 
   urlSel.innerHTML = `<option value="">+ Create new course automatically</option>${optionsHtml}`;
   pdfSel.innerHTML = `<option value="">+ Create new course automatically</option>${optionsHtml}`;
   manSel.innerHTML = optionsHtml || `<option value="">Add a course first</option>`;
   if (editSel) editSel.innerHTML = optionsHtml;
+  if (jsonSel) jsonSel.innerHTML = `<option value="">+ Create new course automatically</option>${optionsHtml}`;
 
   if (prevUrl) urlSel.value = prevUrl;
   if (prevPdf) pdfSel.value = prevPdf;
   if (prevMan) manSel.value = prevMan;
   if (editSel && prevEdit) editSel.value = prevEdit;
+  if (jsonSel && prevJson) jsonSel.value = prevJson;
 
   toggleNewCourseFields("url");
   toggleNewCourseFields("pdf");
@@ -725,7 +858,65 @@ function renderReviewView(container, events) {
     `
     : "";
 
-  container.innerHTML = headerHtml + pendingHtml + dismissedHtml;
+  const changesHtml = state.changes.length
+    ? `
+      <div class="changes-section">
+        <h3 class="agenda-group-title">
+          Detected Deadline Changes
+          <span class="group-count">${state.changes.length}</span>
+        </h3>
+        ${state.changes
+          .map((ch) => {
+            const label = FIELD_LABELS[ch.field_name] || ch.field_name;
+            const when = ch.detected_at ? new Date(ch.detected_at).toLocaleString() : "";
+            return `
+              <div class="change-card" style="--ev-color: ${escapeHtml(ch.course_color)}">
+                <div class="change-card-main">
+                  <div class="agenda-title-row">
+                    <strong>${escapeHtml(ch.event_title)}</strong>
+                    <span class="badge badge-course" style="color:${escapeHtml(ch.course_color)}">${escapeHtml(ch.course_code)}</span>
+                  </div>
+                  <div class="change-diff">
+                    <span><strong>${escapeHtml(label)}:</strong></span>
+                    <span class="change-old">${escapeHtml(ch.old_value ?? "none")}</span>
+                    <span>→</span>
+                    <span class="change-new">${escapeHtml(ch.new_value ?? "none")}</span>
+                    ${when ? `<span class="muted">· ${escapeHtml(when)}</span>` : ""}
+                  </div>
+                </div>
+                <div class="review-card-actions">
+                  <button class="btn btn-secondary btn-sm" data-open-change-event="${ch.event_id}">View</button>
+                  <button class="btn btn-ghost-danger btn-sm" data-dismiss-change="${ch.id}">Acknowledge</button>
+                </div>
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+    `
+    : "";
+
+  container.innerHTML = headerHtml + pendingHtml + changesHtml + dismissedHtml;
+
+  container.querySelectorAll("[data-open-change-event]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = Number(btn.dataset.openChangeEvent);
+      const ev = state.events.find((x) => x.id === id) || state.dismissedEvents.find((x) => x.id === id);
+      if (ev) openDrawer(ev, false);
+    });
+  });
+
+  container.querySelectorAll("[data-dismiss-change]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.dismissChange);
+      try {
+        await apiJson(`/api/changes/${id}`, { method: "DELETE" });
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  });
 
   const approveAllBtn = document.getElementById("approveAllBtn");
   if (approveAllBtn) {
@@ -866,6 +1057,28 @@ function openDrawer(ev, startEditing = false) {
   descWrap.classList.toggle("hidden", !ev.description);
   document.getElementById("drawerDescription").textContent = ev.description || "";
 
+  const evChanges = state.changes.filter((ch) => ch.event_id === ev.id);
+  const changesWrap = document.getElementById("drawerChangesWrap");
+  const changesList = document.getElementById("drawerChangesList");
+  changesWrap.classList.toggle("hidden", evChanges.length === 0);
+  changesList.innerHTML = evChanges
+    .map((ch) => {
+      const label = FIELD_LABELS[ch.field_name] || ch.field_name;
+      const when = ch.detected_at ? new Date(ch.detected_at).toLocaleString() : "";
+      return `
+        <div class="change-history-item">
+          <div>
+            <strong>${escapeHtml(label)}:</strong>
+            <span class="change-old">${escapeHtml(ch.old_value ?? "none")}</span>
+            →
+            <span class="change-new">${escapeHtml(ch.new_value ?? "none")}</span>
+          </div>
+          <span class="change-history-time">${escapeHtml(when)}</span>
+        </div>
+      `;
+    })
+    .join("");
+
   setDrawerEditMode(startEditing);
   document.getElementById("drawerBackdrop").classList.remove("hidden");
   document.getElementById("eventDrawer").classList.remove("hidden");
@@ -878,16 +1091,60 @@ function closeDrawer() {
   document.getElementById("eventDrawer").classList.add("hidden");
 }
 
-function openModal(initialTab = "url") {
+function openModal(initialTab = "batch") {
   document.getElementById("modalBackdrop").classList.remove("hidden");
   document.getElementById("addModal").classList.remove("hidden");
   setModalTab(initialTab);
   clearFormFeedback();
+  updateBatchKeyWarning();
 }
 
 function closeModal() {
   document.getElementById("modalBackdrop").classList.add("hidden");
   document.getElementById("addModal").classList.add("hidden");
+}
+
+function applyByokPresetToForm(presetKey) {
+  const preset = BYOK_PRESETS[presetKey] || BYOK_PRESETS.gemini;
+  const showBaseUrl = preset.provider === "openai";
+  document.getElementById("byokBaseUrlRow").classList.toggle("hidden", !showBaseUrl);
+  document.getElementById("byokHelpLink").innerHTML = preset.helpHtml;
+  document.getElementById("byokModel").value = preset.model;
+  document.getElementById("byokBaseUrl").value = preset.baseUrl;
+}
+
+function openSettingsModal() {
+  const cfg = loadByokConfig();
+  const presetKey = (cfg && cfg.preset) || "gemini";
+  document.getElementById("byokPreset").value = presetKey;
+  applyByokPresetToForm(presetKey);
+  if (cfg) {
+    document.getElementById("byokApiKey").value = cfg.apiKey || "";
+    if (cfg.model) document.getElementById("byokModel").value = cfg.model;
+    if (cfg.baseUrl) document.getElementById("byokBaseUrl").value = cfg.baseUrl;
+  } else {
+    document.getElementById("byokApiKey").value = "";
+  }
+  document.getElementById("byokFeedback").classList.add("hidden");
+  document.getElementById("settingsBackdrop").classList.remove("hidden");
+  document.getElementById("settingsModal").classList.remove("hidden");
+}
+
+function closeSettingsModal() {
+  document.getElementById("settingsBackdrop").classList.add("hidden");
+  document.getElementById("settingsModal").classList.add("hidden");
+}
+
+function readByokFormConfig() {
+  const presetKey = document.getElementById("byokPreset").value;
+  const preset = BYOK_PRESETS[presetKey] || BYOK_PRESETS.gemini;
+  return {
+    preset: presetKey,
+    provider: preset.provider,
+    apiKey: document.getElementById("byokApiKey").value.trim(),
+    model: document.getElementById("byokModel").value.trim(),
+    baseUrl: preset.provider === "openai" ? document.getElementById("byokBaseUrl").value.trim() : "",
+  };
 }
 
 function setModalTab(tabName) {
@@ -907,10 +1164,22 @@ function showFormFeedback(id, message, kind = "info") {
 }
 
 function clearFormFeedback() {
-  ["urlFormFeedback", "pdfFormFeedback", "manualFormFeedback"].forEach((id) => {
+  ["batchFormFeedback", "urlFormFeedback", "pdfFormFeedback", "manualFormFeedback", "promptFormFeedback"].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.classList.add("hidden");
   });
+  const batchList = document.getElementById("batchResultsList");
+  if (batchList) {
+    batchList.innerHTML = "";
+    batchList.classList.add("hidden");
+  }
+}
+
+function updateBatchKeyWarning() {
+  const warnEl = document.getElementById("batchNoKeyWarning");
+  if (!warnEl) return;
+  const hasKey = Boolean(loadByokConfig() || (state.status && state.status.llm_configured));
+  warnEl.classList.toggle("hidden", hasKey);
 }
 
 function setView(viewName) {
@@ -1011,10 +1280,176 @@ function wireEvents() {
     renderActiveView();
   });
 
-  // Banner dismiss
+  // Banner dismiss & shortcuts
   document.getElementById("bannerDismissBtn").addEventListener("click", () => {
     state.bannerDismissed = true;
     document.getElementById("llmBanner").classList.add("hidden");
+  });
+  document.getElementById("bannerOpenSettingsBtn").addEventListener("click", openSettingsModal);
+  document.getElementById("bannerOpenPromptBtn").addEventListener("click", () => openModal("prompt"));
+
+  // BYOK Settings Modal
+  document.getElementById("openSettingsBtn").addEventListener("click", openSettingsModal);
+  document.getElementById("llmStatusPill").addEventListener("click", openSettingsModal);
+  document.getElementById("closeSettingsBtn").addEventListener("click", closeSettingsModal);
+  document.getElementById("settingsBackdrop").addEventListener("click", closeSettingsModal);
+  document.getElementById("byokPreset").addEventListener("change", (e) => {
+    applyByokPresetToForm(e.target.value);
+  });
+  document.getElementById("toggleByokKeyVis").addEventListener("click", (e) => {
+    const inp = document.getElementById("byokApiKey");
+    const isPw = inp.type === "password";
+    inp.type = isPw ? "text" : "password";
+    e.target.textContent = isPw ? "Hide" : "Show";
+  });
+  document.getElementById("clearByokBtn").addEventListener("click", () => {
+    saveByokConfig(null);
+    document.getElementById("byokApiKey").value = "";
+    showFormFeedback("byokFeedback", "Cleared saved browser API key.", "info");
+    renderStatus();
+  });
+  document.getElementById("testByokBtn").addEventListener("click", async () => {
+    const cfg = readByokFormConfig();
+    if (!cfg.apiKey) {
+      showFormFeedback("byokFeedback", "Paste an API key first to test it.", "error");
+      return;
+    }
+    const btn = document.getElementById("testByokBtn");
+    btn.disabled = true;
+    btn.textContent = "Testing…";
+    try {
+      const resp = await fetch("/api/llm/test", {
+        method: "POST",
+        headers: getByokHeaders(cfg),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "Connection failed.");
+      showFormFeedback("byokFeedback", data.message, "success");
+    } catch (err) {
+      showFormFeedback("byokFeedback", err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Test Key";
+    }
+  });
+  document.getElementById("byokForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const cfg = readByokFormConfig();
+    if (!cfg.apiKey) {
+      showFormFeedback("byokFeedback", "Please paste an API key (or click Clear Key).", "error");
+      return;
+    }
+    saveByokConfig(cfg);
+    renderStatus();
+    closeSettingsModal();
+    showToast(`Saved ${cfg.preset} API key in this browser`, "success");
+  });
+
+  // Zero-key Copy Prompt / Paste JSON Tab
+  document.getElementById("promptSourceType").addEventListener("change", (e) => {
+    const isPdf = e.target.value === "pdf";
+    document.getElementById("promptUrlInputs").classList.toggle("hidden", isPdf);
+    document.getElementById("promptPdfInputs").classList.toggle("hidden", !isPdf);
+  });
+
+  document.getElementById("buildPromptBtn").addEventListener("click", async () => {
+    const sourceType = document.getElementById("promptSourceType").value;
+    const btn = document.getElementById("buildPromptBtn");
+    btn.disabled = true;
+    btn.textContent = "Scraping…";
+    showFormFeedback("promptFormFeedback", "Fetching source and preparing clean prompt…", "info");
+
+    try {
+      let res;
+      if (sourceType === "pdf") {
+        const file = document.getElementById("promptPdfFile").files[0];
+        if (!file) throw new Error("Choose a PDF file first.");
+        const fd = new FormData();
+        fd.append("file", file);
+        res = await apiJson("/api/prompt/build-pdf", { method: "POST", body: fd });
+      } else {
+        const urls = document
+          .getElementById("promptUrlsTextarea")
+          .value.split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (!urls.length) throw new Error("Enter at least one professor URL.");
+        res = await apiJson("/api/prompt/build", {
+          method: "POST",
+          body: JSON.stringify({
+            urls,
+            follow_links: document.getElementById("promptFollowLinks").checked,
+          }),
+        });
+      }
+
+      state.lastPromptSourceUrls = res.source_urls || [];
+      const box = document.getElementById("generatedPromptBox");
+      box.value = res.prompt;
+      box.classList.remove("hidden");
+      document.getElementById("copyPromptBtn").classList.remove("hidden");
+      document.getElementById("promptStatsLabel").textContent =
+        `${res.pages_fetched} page(s), ${res.pdfs_parsed} PDF(s) • ${res.char_count.toLocaleString()} chars`;
+      showFormFeedback(
+        "promptFormFeedback",
+        "Prompt ready! Click Copy Prompt, paste it into ChatGPT/Gemini/Claude, then paste the JSON reply below.",
+        "success"
+      );
+    } catch (err) {
+      showFormFeedback("promptFormFeedback", err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Prepare Prompt";
+    }
+  });
+
+  document.getElementById("copyPromptBtn").addEventListener("click", async () => {
+    const box = document.getElementById("generatedPromptBox");
+    try {
+      await navigator.clipboard.writeText(box.value);
+      showToast("Prompt copied! Paste it into ChatGPT, Gemini, or Claude.", "success");
+    } catch {
+      box.select();
+      document.execCommand("copy");
+      showToast("Prompt selected & copied.", "success");
+    }
+  });
+
+  document.getElementById("jsonIngestForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const rawJson = document.getElementById("pastedJsonTextarea").value.trim();
+    if (!rawJson) {
+      showFormFeedback("promptFormFeedback", "Paste the JSON response first.", "error");
+      return;
+    }
+    const courseIdVal = document.getElementById("jsonCourseSelect").value;
+    const submitBtn = document.getElementById("jsonSubmitBtn");
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Importing…";
+    try {
+      const res = await apiJson("/api/ingest/json", {
+        method: "POST",
+        body: JSON.stringify({
+          course_id: courseIdVal ? Number(courseIdVal) : null,
+          source_urls: state.lastPromptSourceUrls,
+          raw_json: rawJson,
+        }),
+      });
+      const lines = [
+        `Imported into ${res.course.code}: ${res.events_added} event(s) added` +
+          (res.events_skipped_duplicate ? `, ${res.events_skipped_duplicate} duplicate(s) skipped` : ""),
+      ];
+      if (res.warnings?.length) lines.push(...res.warnings.slice(0, 3).map((w) => `Note: ${w}`));
+      showFormFeedback("promptFormFeedback", lines.join("\n"), res.events_added > 0 ? "success" : "warning");
+      document.getElementById("pastedJsonTextarea").value = "";
+      await refreshAll();
+      if (res.events_added > 0) showToast(`Imported ${res.events_added} event(s) to ${res.course.code}`, "success");
+    } catch (err) {
+      showFormFeedback("promptFormFeedback", err.message, "error");
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Import Events";
+    }
   });
 
   // Demo & Clear
@@ -1027,6 +1462,30 @@ function wireEvents() {
       showToast(err.message, "error");
     }
   };
+  document.getElementById("recheckAllBtn").addEventListener("click", async () => {
+    const btn = document.getElementById("recheckAllBtn");
+    btn.disabled = true;
+    const origHtml = btn.innerHTML;
+    btn.textContent = "Checking sources…";
+    try {
+      const res = await apiJson("/api/recheck-all", { method: "POST" });
+      if (res.courses_checked === 0) {
+        showToast("No saved URL sources to re-check yet (demo courses use placeholder links).", "info");
+      } else {
+        showToast(
+          `Checked ${res.total_sources_checked} source(s): ${res.total_changes_detected} change(s), ${res.total_events_added} new event(s)`,
+          "success"
+        );
+      }
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+    }
+  });
+
   document.getElementById("loadDemoBtn").addEventListener("click", handleLoadDemo);
   document.getElementById("emptyDemoBtn").addEventListener("click", handleLoadDemo);
 
@@ -1148,8 +1607,13 @@ function wireEvents() {
   });
 
   // Modal
-  document.getElementById("openAddModalBtn").addEventListener("click", () => openModal("url"));
-  document.getElementById("emptyAddBtn").addEventListener("click", () => openModal("url"));
+  document.getElementById("openAddModalBtn").addEventListener("click", () => openModal("batch"));
+  document.getElementById("emptyAddBtn").addEventListener("click", () => openModal("batch"));
+  document.getElementById("batchOpenSettingsBtn").addEventListener("click", () => {
+    closeModal();
+    openSettingsModal();
+  });
+  document.getElementById("batchOpenPromptBtn").addEventListener("click", () => setModalTab("prompt"));
   document.getElementById("closeModalBtn").addEventListener("click", closeModal);
   document.getElementById("modalBackdrop").addEventListener("click", closeModal);
   document.querySelectorAll("[data-close-modal]").forEach((b) => b.addEventListener("click", closeModal));
@@ -1160,6 +1624,93 @@ function wireEvents() {
 
   document.getElementById("urlCourseSelect").addEventListener("change", () => toggleNewCourseFields("url"));
   document.getElementById("pdfCourseSelect").addEventListener("change", () => toggleNewCourseFields("pdf"));
+
+  // Group / Batch Ingestion Form
+  document.getElementById("batchIngestForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const raw = document.getElementById("batchUrlsTextarea").value;
+    const urls = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (!urls.length) {
+      showFormFeedback("batchFormFeedback", "Please paste at least one course URL.", "error");
+      return;
+    }
+
+    const submitBtn = document.getElementById("batchSubmitBtn");
+    const resultsEl = document.getElementById("batchResultsList");
+    submitBtn.disabled = true;
+    submitBtn.textContent = `Importing ${urls.length} class${urls.length === 1 ? "" : "es"}…`;
+    resultsEl.innerHTML = "";
+    resultsEl.classList.add("hidden");
+    showFormFeedback(
+      "batchFormFeedback",
+      `Scraping and extracting ${urls.length} course${urls.length === 1 ? "" : "s"}… This may take a moment.`,
+      "info"
+    );
+
+    const payload = {
+      urls,
+      term: document.getElementById("batchTermInput").value.trim() || "Current Term",
+      follow_links: document.getElementById("batchFollowLinksCheckbox").checked,
+      max_linked_pages: 4,
+    };
+
+    try {
+      const res = await apiJson("/api/ingest/batch", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      const summaryKind =
+        res.succeeded > 0 && res.failed === 0
+          ? "success"
+          : res.succeeded > 0
+            ? "warning"
+            : "error";
+      showFormFeedback(
+        "batchFormFeedback",
+        `Imported ${res.succeeded} of ${res.results.length} class(es) — ${res.total_events_added} total event(s) added` +
+          (res.failed ? ` (${res.failed} failed)` : "") +
+          ".",
+        summaryKind
+      );
+
+      resultsEl.innerHTML = res.results
+        .map((item) => {
+          if (item.ok && item.course) {
+            return `
+              <div class="batch-result-item ok">
+                <div>
+                  <strong style="color:${escapeHtml(item.course.color)}">${escapeHtml(item.course.code)}</strong>
+                  — ${escapeHtml(item.course.name)}
+                  <span class="muted">(${item.events_added} event${item.events_added === 1 ? "" : "s"})</span>
+                </div>
+                <div class="batch-result-url">${escapeHtml(item.url)}</div>
+              </div>
+            `;
+          }
+          return `
+            <div class="batch-result-item err">
+              <div><strong>Failed:</strong> ${escapeHtml(item.error || "Unknown error")}</div>
+              <div class="batch-result-url">${escapeHtml(item.url)}</div>
+            </div>
+          `;
+        })
+        .join("");
+      resultsEl.classList.remove("hidden");
+
+      await refreshAll();
+      if (res.succeeded > 0) {
+        showToast(
+          `Imported ${res.succeeded} class(es) (${res.total_events_added} events)`,
+          "success"
+        );
+      }
+    } catch (err) {
+      showFormFeedback("batchFormFeedback", err.message, "error");
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Import All Classes";
+    }
+  });
 
   // URL Ingestion Form
   document.getElementById("urlIngestForm").addEventListener("submit", async (e) => {
@@ -1318,6 +1869,7 @@ function wireEvents() {
     if (e.key === "Escape") {
       closeModal();
       closeDrawer();
+      closeSettingsModal();
       return;
     }
     if (inInput) return;

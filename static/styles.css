@@ -1368,7 +1368,7 @@ html, body {
   color: var(--text-secondary);
 }
 
-.form-row input,
+.form-row input:not([type="checkbox"]),
 .form-row select,
 .form-row textarea {
   width: 100%;
@@ -1401,15 +1401,21 @@ html, body {
 
 .checkbox-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  justify-content: flex-start;
   gap: 8px;
   font-size: 12.5px;
   color: var(--text-secondary);
   cursor: pointer;
+  text-align: left;
+  width: fit-content;
 }
 
-.checkbox-row input {
-  margin-top: 2px;
+.checkbox-row input[type="checkbox"] {
+  width: auto;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
   accent-color: var(--accent);
 }
 
@@ -1678,6 +1684,197 @@ html, body {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* Change Detection History */
+.changes-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.change-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--ev-color, var(--accent));
+  border-radius: var(--radius-sm);
+  flex-wrap: wrap;
+}
+
+.change-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 220px;
+  flex: 1;
+}
+
+.change-diff {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.change-old {
+  text-decoration: line-through;
+  color: var(--danger);
+  opacity: 0.85;
+}
+
+.change-new {
+  color: var(--success);
+  font-weight: 600;
+}
+
+.change-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.change-history-item {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.change-history-time {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* BYOK Settings & AI Prompt Mode */
+.status-pill-btn {
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.status-pill-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.privacy-note {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid rgba(22, 101, 52, 0.22);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.password-wrap {
+  display: flex;
+  gap: 8px;
+}
+
+.password-wrap input {
+  flex: 1;
+}
+
+.field-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.field-hint a {
+  color: var(--accent);
+}
+
+.settings-actions {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.settings-actions-right {
+  display: flex;
+  gap: 8px;
+}
+
+.modal-hint {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.prompt-build-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mono-textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+  font-size: 12px !important;
+  line-height: 1.4;
+}
+
+.stack-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.modal-tabs {
+  overflow-x: auto;
+}
+
+.modal-tab {
+  white-space: nowrap;
+}
+
+.batch-results-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.batch-result-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 12.5px;
+}
+
+.batch-result-item.ok {
+  border-left: 3px solid var(--success);
+}
+
+.batch-result-item.err {
+  border-left: 3px solid var(--danger);
+  background: var(--danger-soft);
+}
+
+.batch-result-url {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 @keyframes slideUp {

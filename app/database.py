@@ -233,6 +233,48 @@ class Database:
     # Sources
     # ------------------------------------------------------------------
 
+    def list_recheckable_sources(self, course_id: int) -> list[dict]:
+        """Return saved URL-backed sources (HTML pages or remote PDFs) for a course."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM sources
+                WHERE course_id = ?
+                  AND url IS NOT NULL
+                  AND TRIM(url) != ''
+                  AND last_status != 'demo'
+                ORDER BY id ASC
+                """,
+                (course_id,),
+            ).fetchall()
+        # Deduplicate by URL, keeping the most recent record
+        by_url: dict[str, dict] = {}
+        for row in rows:
+            d = dict(row)
+            by_url[d["url"]] = d
+        return list(by_url.values())
+
+    def update_source_fetch(
+        self,
+        source_id: int,
+        last_status: str,
+        content_hash: str | None = None,
+        last_error: str | None = None,
+        raw_excerpt: str | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        fields = ["last_fetched_at = ?", "last_status = ?", "last_error = ?"]
+        values: list = [now, last_status, last_error]
+        if content_hash is not None:
+            fields.append("content_hash = ?")
+            values.append(content_hash)
+        if raw_excerpt is not None:
+            fields.append("raw_excerpt = ?")
+            values.append(raw_excerpt[:2000])
+        values.append(source_id)
+        with self.connect() as conn:
+            conn.execute(f"UPDATE sources SET {', '.join(fields)} WHERE id = ?", values)
+
     def record_source(
         self,
         course_id: int,
@@ -462,6 +504,71 @@ class Database:
                 )
             return cur.rowcount
 
+    def record_event_change(
+        self,
+        event_id: int,
+        field_name: str,
+        old_value: str | None,
+        new_value: str | None,
+    ) -> dict:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO event_changes (event_id, field_name, old_value, new_value, detected_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (event_id, field_name, old_value, new_value, now),
+            )
+            change_id = int(cur.lastrowid)
+        return {
+            "id": change_id,
+            "event_id": event_id,
+            "field_name": field_name,
+            "old_value": old_value,
+            "new_value": new_value,
+            "detected_at": now,
+        }
+
+    def list_event_changes(
+        self,
+        course_id: int | None = None,
+        event_id: int | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        clauses: list[str] = []
+        params: list = []
+        if course_id is not None:
+            clauses.append("e.course_id = ?")
+            params.append(course_id)
+        if event_id is not None:
+            clauses.append("ch.event_id = ?")
+            params.append(event_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(limit, 200)))
+        sql = f"""
+            SELECT ch.*,
+                   e.course_id,
+                   e.title AS event_title,
+                   e.event_type,
+                   c.code AS course_code,
+                   c.color AS course_color
+            FROM event_changes ch
+            JOIN events e ON e.id = ch.event_id
+            JOIN courses c ON c.id = e.course_id
+            {where_sql}
+            ORDER BY ch.id DESC
+            LIMIT ?
+        """
+        with self.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_event_change(self, change_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM event_changes WHERE id = ?", (change_id,))
+            return cur.rowcount > 0
+
     def delete_event(self, event_id: int) -> bool:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
@@ -496,10 +603,14 @@ class Database:
             needs_review_count = conn.execute(
                 "SELECT COUNT(*) FROM events WHERE review_status = 'needs_review'"
             ).fetchone()[0]
+            recent_changes_count = conn.execute(
+                "SELECT COUNT(*) FROM event_changes"
+            ).fetchone()[0]
         return {
             "total_courses": total_courses,
             "total_events": total_events,
             "upcoming_exams": upcoming_exams,
             "due_this_week": due_this_week,
             "needs_review_count": needs_review_count,
+            "recent_changes_count": recent_changes_count,
         }

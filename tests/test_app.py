@@ -7,12 +7,16 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from app.change_detector import reconcile_course_events
 from app.config import Settings
 from app.database import Database
-from app.extractor import _parse_batch_safely
+from app.extractor import LLMExtractor, LLMOverride, _parse_batch_safely
 from app.ics_export import escape_ics_text, events_to_ics, fold_ics_line
 from app.main import create_app
+from app.schemas import ExtractedEvent, ExtractionBatch
 from app.scraper import (
+    CrawlResult,
+    FetchedDocument,
     discover_relevant_links,
     html_to_clean_markdown,
     validate_safe_url,
@@ -60,6 +64,9 @@ def test_discover_relevant_links_prioritizes_syllabus_and_pdfs() -> None:
       <a href="/about.html">About Department</a>
       <a href="/cs101/syllabus.pdf">Course Syllabus (PDF)</a>
       <a href="/cs101/schedule.html">Detailed Schedule</a>
+      <a href="/cs101/homeworks/hw4-sol.pdf">HW 4 Solutions</a>
+      <a href="/cs101/slides/lec12.pdf">Lecture 12 Slides</a>
+      <a href="/cs101/random-paper.pdf">Background Paper</a>
       <a href="https://other.org/logo.png">Logo</a>
       <a href="/cs101/homework.html">Homework Assignments</a>
     </body></html>
@@ -68,6 +75,10 @@ def test_discover_relevant_links_prioritizes_syllabus_and_pdfs() -> None:
     assert "https://prof.example.edu/cs101/syllabus.pdf" in links
     assert "https://prof.example.edu/cs101/schedule.html" in links
     assert "https://prof.example.edu/cs101/homework.html" in links
+    assert links[0] == "https://prof.example.edu/cs101/syllabus.pdf"
+    assert all("hw4-sol" not in u for u in links)
+    assert all("lec12" not in u for u in links)
+    assert all("random-paper" not in u for u in links)
     assert all("about.html" not in u for u in links)
     assert all("logo.png" not in u for u in links)
 
@@ -164,6 +175,45 @@ def test_parse_llm_batch_repairs_trailing_commas_and_truncation() -> None:
     assert batch2.events[0].title == "Lab 1"
     assert batch2.course_code_hint == "BIO 115"
     assert any("recovered 1 event" in w for w in warnings2)
+
+
+def test_parse_llm_batch_repairs_unescaped_quotes_and_markdown_urls() -> None:
+    raw = """{
+      "course_code_hint": "CSE 120",
+      "course_name_hint": "Principles of Computer Operating Systems",
+      "professor_hint": "Voelker",
+      "events": [
+        {
+          "title": "Midterm Exam",
+          "event_type": "exam",
+          "due_date": "2026-10-27",
+          "weight": "30%",
+          "description": "One 8.5x11" double-sided page of notes allowed.",
+          "source_url": "[https://cseweb.ucsd.edu/classes/fa26/cse120-001/](https://cseweb.ucsd.edu/classes/fa26/cse120-001/)",
+          "confidence": "high"
+        },
+        {
+          "title": "Final Exam",
+          "event_type": "exam",
+          "due_date": "2026-12-08",
+          "due_time": "08:00",
+          "location": "PC Theater",
+          "weight": "35%",
+          "description": "8:00-11:00am. One 8.5x11" double-sided page of notes allowed.",
+          "source_url": "[https://cseweb.ucsd.edu/classes/fa26/cse120-001/](https://cseweb.ucsd.edu/classes/fa26/cse120-001/)",
+          "confidence": "high"
+        }
+      ]
+    }"""
+    batch, warnings = _parse_batch_safely(raw)
+    assert warnings == []
+    assert batch.course_code_hint == "CSE 120"
+    assert batch.professor_hint == "Voelker"
+    assert len(batch.events) == 2
+    assert batch.events[0].description == 'One 8.5x11" double-sided page of notes allowed.'
+    assert batch.events[0].source_url == "https://cseweb.ucsd.edu/classes/fa26/cse120-001/"
+    assert batch.events[1].due_time == "08:00"
+    assert batch.events[1].location == "PC Theater"
 
 
 def test_api_index_and_status(client: TestClient) -> None:
@@ -383,3 +433,441 @@ def test_event_edit_review_dismiss_and_approve_all(client: TestClient) -> None:
         },
     )
     assert dup_resp.status_code == 409
+
+
+def test_reconcile_detects_moved_deadlines_and_new_events(tmp_path: Path) -> None:
+    db = Database(tmp_path / "reconcile.db")
+    course = db.create_course(code="CS 320", name="Algorithms", professor="Prof. Patel")
+    db.insert_events(
+        course["id"],
+        [
+            {
+                "title": "Midterm Exam 1",
+                "event_type": "exam",
+                "due_date": "2026-11-10",
+                "due_time": "14:00",
+                "location": "Hall A",
+                "weight": "20%",
+                "confidence": "high",
+                "review_status": "approved",
+            },
+            {
+                "title": "HW 1",
+                "event_type": "hw",
+                "due_date": "2026-11-01",
+                "due_time": "23:59",
+                "confidence": "high",
+                "review_status": "dismissed",
+            },
+        ],
+    )
+
+    rec = reconcile_course_events(
+        db=db,
+        course_id=course["id"],
+        extracted_events=[
+            # Moved date + room change
+            {
+                "title": "Midterm Exam 1",
+                "event_type": "exam",
+                "due_date": "2026-11-17",
+                "due_time": "14:00",
+                "location": "Hall B",
+                "weight": None,  # sparse scrape should NOT wipe existing "20%"
+                "confidence": "high",
+            },
+            # Dismissed event should stay untouched
+            {
+                "title": "HW 1",
+                "event_type": "hw",
+                "due_date": "2026-11-03",
+                "due_time": "23:59",
+                "confidence": "high",
+            },
+            # Brand-new event
+            {
+                "title": "Quiz 2",
+                "event_type": "quiz",
+                "due_date": "2026-11-20",
+                "confidence": "medium",
+            },
+        ],
+    )
+
+    assert rec.events_updated == 1
+    assert rec.events_added == 1
+    assert rec.changes_detected == 2  # due_date + location
+
+    events = db.list_events(course_ids=[course["id"]], include_dismissed=True)
+    midterm = next(ev for ev in events if ev["title"] == "Midterm Exam 1")
+    assert midterm["due_date"] == "2026-11-17"
+    assert midterm["location"] == "Hall B"
+    assert midterm["weight"] == "20%"
+    assert midterm["review_status"] == "needs_review"
+
+    hw1 = next(ev for ev in events if ev["title"] == "HW 1")
+    assert hw1["due_date"] == "2026-11-01"
+    assert hw1["review_status"] == "dismissed"
+
+    quiz = next(ev for ev in events if ev["title"] == "Quiz 2")
+    assert quiz["review_status"] == "needs_review"
+
+    changes = db.list_event_changes(course_id=course["id"])
+    assert len(changes) == 2
+    by_field = {c["field_name"]: (c["old_value"], c["new_value"]) for c in changes}
+    assert by_field["due_date"] == ("2026-11-10", "2026-11-17")
+    assert by_field["location"] == ("Hall A", "Hall B")
+
+
+def test_api_recheck_uses_content_hash_and_logs_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings(database_path=str(tmp_path / "recheck.db"), gemini_api_key="fake-key")
+    db = Database(tmp_path / "recheck.db")
+    app = create_app(settings=settings, db=db)
+    client = TestClient(app)
+
+    course = db.create_course(code="MATH 240", name="Linear Algebra")
+    url = "https://example.edu/math240/schedule"
+    db.record_source(
+        course_id=course["id"],
+        source_type="url",
+        url=url,
+        content_hash="hash-v1",
+        last_status="ok",
+    )
+    db.insert_events(
+        course["id"],
+        [
+            {
+                "title": "Midterm 1",
+                "event_type": "exam",
+                "due_date": "2026-11-05",
+                "confidence": "high",
+                "review_status": "approved",
+            }
+        ],
+    )
+
+    extract_calls = 0
+
+    async def fake_crawl_unchanged(**_kwargs):
+        return CrawlResult(
+            documents=[
+                FetchedDocument(
+                    source_type="url",
+                    url=url,
+                    filename=None,
+                    title="Schedule",
+                    content="unchanged",
+                    content_hash="hash-v1",
+                )
+            ],
+            pages_fetched=1,
+        )
+
+    async def fake_crawl_changed(**_kwargs):
+        return CrawlResult(
+            documents=[
+                FetchedDocument(
+                    source_type="url",
+                    url=url,
+                    filename=None,
+                    title="Schedule",
+                    content="moved midterm",
+                    content_hash="hash-v2",
+                )
+            ],
+            pages_fetched=1,
+        )
+
+    async def fake_extract(**_kwargs):
+        nonlocal extract_calls
+        extract_calls += 1
+        return (
+            ExtractionBatch(
+                events=[
+                    ExtractedEvent(
+                        title="Midterm 1",
+                        event_type="exam",
+                        due_date="2026-11-12",
+                        confidence="high",
+                    )
+                ]
+            ),
+            "gemini",
+            [],
+        )
+
+    import app.main as main_mod
+
+    monkeypatch.setattr(main_mod, "crawl_course_urls", fake_crawl_unchanged)
+    monkeypatch.setattr(app.state.extractor, "extract", fake_extract)
+
+    # First re-check: hash unchanged -> skips LLM extraction
+    r1 = client.post(f"/api/courses/{course['id']}/recheck")
+    assert r1.status_code == 200
+    assert r1.json()["sources_unchanged"] == 1
+    assert r1.json()["changes_detected"] == 0
+    assert extract_calls == 0
+
+    # Second re-check: hash changed -> calls LLM, records deadline change
+    monkeypatch.setattr(main_mod, "crawl_course_urls", fake_crawl_changed)
+    r2 = client.post(f"/api/courses/{course['id']}/recheck")
+    assert r2.status_code == 200
+    assert r2.json()["sources_changed"] == 1
+    assert r2.json()["changes_detected"] == 1
+    assert extract_calls == 1
+
+    changes = client.get("/api/changes").json()
+    assert len(changes) == 1
+    assert changes[0]["field_name"] == "due_date"
+    assert changes[0]["old_value"] == "2026-11-05"
+    assert changes[0]["new_value"] == "2026-11-12"
+    assert client.get("/api/status").json()["recent_changes_count"] == 1
+
+    ev_id = changes[0]["event_id"]
+    assert len(client.get(f"/api/events/{ev_id}/changes").json()) == 1
+
+    # Acknowledge change
+    assert client.delete(f"/api/changes/{changes[0]['id']}").status_code == 200
+    assert client.get("/api/changes").json() == []
+
+
+def test_byok_override_headers_and_ssrf_guard(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    base = LLMExtractor(Settings(gemini_api_key="", openai_api_key=""))
+    assert base.provider is None
+
+    scoped_gemini = base.with_override(
+        LLMOverride(provider="gemini", api_key="user-gem-key", model="gemini-3.5-flash")
+    )
+    assert scoped_gemini.provider == "gemini"
+    assert scoped_gemini.model_name == "gemini-3.5-flash"
+
+    scoped_openai = base.with_override(
+        LLMOverride(
+            provider="openai",
+            api_key="user-groq-key",
+            model="llama-3.3-70b-versatile",
+            base_url="https://api.groq.com/openai/v1",
+        )
+    )
+    assert scoped_openai.provider == "openai"
+    assert scoped_openai.settings.openai_base_url == "https://api.groq.com/openai/v1"
+
+    # Blocks private base URLs (SSRF guard) and unsupported providers
+    bad_base = client.post(
+        "/api/llm/test",
+        headers={
+            "X-LLM-Provider": "openai",
+            "X-LLM-Api-Key": "secret",
+            "X-LLM-Base-Url": "http://127.0.0.1:9999/v1",
+        },
+    )
+    assert bad_base.status_code == 400
+
+    bad_prov = client.post(
+        "/api/llm/test",
+        headers={"X-LLM-Provider": "unknown", "X-LLM-Api-Key": "secret"},
+    )
+    assert bad_prov.status_code == 400
+
+    # Valid BYOK test succeeds when upstream responds cleanly
+    async def fake_test(self):
+        return (self.provider, self.model_name)
+
+    monkeypatch.setattr(LLMExtractor, "test_connection", fake_test)
+    ok_resp = client.post(
+        "/api/llm/test",
+        headers={
+            "X-LLM-Provider": "gemini",
+            "X-LLM-Api-Key": "user-key",
+            "X-LLM-Model": "gemini-3.5-flash",
+        },
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["ok"] is True
+    assert ok_resp.json()["provider"] == "gemini"
+
+
+def test_prompt_build_and_pasted_json_ingest(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.main as main_mod
+
+    async def fake_crawl(**_kwargs):
+        return CrawlResult(
+            documents=[
+                FetchedDocument(
+                    source_type="url",
+                    url="https://example.edu/econ101/syllabus",
+                    filename=None,
+                    title="ECON 101 Syllabus",
+                    content="| Date | Item |\n| Oct 15 | Midterm |",
+                    content_hash="abc123",
+                )
+            ],
+            pages_fetched=1,
+        )
+
+    monkeypatch.setattr(main_mod, "crawl_course_urls", fake_crawl)
+
+    built = client.post(
+        "/api/prompt/build",
+        json={"urls": ["https://example.edu/econ101/syllabus"], "follow_links": True},
+    )
+    assert built.status_code == 200
+    data = built.json()
+    assert data["pages_fetched"] == 1
+    assert "ECON 101 Syllabus" in data["prompt"]
+    assert "| Oct 15 | Midterm |" in data["prompt"]
+    assert data["source_urls"] == ["https://example.edu/econ101/syllabus"]
+
+    # Paste fenced JSON reply from any AI chat
+    pasted = """Sure! Here's your schedule:
+```json
+{
+  "course_code_hint": "ECON 101",
+  "course_name_hint": "Intro Microeconomics",
+  "professor_hint": "Prof. Lee",
+  "events": [
+    {
+      "title": "Midterm Exam",
+      "event_type": "exam",
+      "due_date": "2026-10-15",
+      "weight": "25%",
+      "confidence": "high"
+    },
+    {
+      "title": "Policy Essay",
+      "event_type": "project",
+      "due_date": "2026-11-02",
+      "confidence": "medium"
+    }
+  ]
+}
+```"""
+    ingested = client.post(
+        "/api/ingest/json",
+        json={
+            "source_urls": data["source_urls"],
+            "raw_json": pasted,
+        },
+    )
+    assert ingested.status_code == 200
+    body = ingested.json()
+    assert body["course"]["code"] == "ECON 101"
+    assert body["events_added"] == 2
+    assert body["llm_provider_used"] == "manual_json"
+
+    events = client.get("/api/events").json()
+    essay = next(ev for ev in events if ev["title"] == "Policy Essay")
+    assert essay["review_status"] == "needs_review"
+
+    # Re-importing same JSON skips duplicates cleanly
+    dup = client.post(
+        "/api/ingest/json",
+        json={
+            "course_id": body["course"]["id"],
+            "source_urls": data["source_urls"],
+            "raw_json": pasted,
+        },
+    )
+    assert dup.status_code == 200
+    assert dup.json()["events_added"] == 0
+    assert dup.json()["events_skipped_duplicate"] == 2
+
+
+def test_api_batch_ingest_requires_key_and_handles_partial_failure(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.main as main_mod
+
+    # Without any API key (server or BYOK header), batch import returns 400
+    no_key = client.post(
+        "/api/ingest/batch",
+        json={"urls": ["https://example.edu/cs120/"]},
+    )
+    assert no_key.status_code == 400
+
+    async def fake_crawl(seed_urls, **_kwargs):
+        url = seed_urls[0]
+        return CrawlResult(
+            documents=[
+                FetchedDocument(
+                    source_type="url",
+                    url=url,
+                    filename=None,
+                    title=url,
+                    content="Schedule content",
+                    content_hash=f"hash-{url}",
+                )
+            ],
+            pages_fetched=1,
+        )
+
+    async def fake_extract(self, documents, **_kwargs):
+        url = documents[0].url or ""
+        if "broken" in url:
+            raise RuntimeError("Upstream error for broken site")
+        if "cs120" in url:
+            return (
+                ExtractionBatch(
+                    course_code_hint="CSE 120",
+                    course_name_hint="Operating Systems",
+                    professor_hint="Voelker",
+                    events=[
+                        ExtractedEvent(
+                            title="Project 0",
+                            event_type="project",
+                            due_date="2026-10-02",
+                            confidence="high",
+                        )
+                    ],
+                ),
+                "gemini",
+                [],
+            )
+        return (
+            ExtractionBatch(
+                course_code_hint="MATH 240",
+                course_name_hint="Linear Algebra",
+                events=[
+                    ExtractedEvent(
+                        title="Midterm 1",
+                        event_type="exam",
+                        due_date="2026-10-20",
+                        confidence="high",
+                    )
+                ],
+            ),
+            "gemini",
+            [],
+        )
+
+    monkeypatch.setattr(main_mod, "crawl_course_urls", fake_crawl)
+    monkeypatch.setattr(LLMExtractor, "extract", fake_extract)
+
+    resp = client.post(
+        "/api/ingest/batch",
+        headers={"X-LLM-Provider": "gemini", "X-LLM-Api-Key": "user-key"},
+        json={
+            "term": "Fall 2026",
+            "urls": [
+                "https://example.edu/cs120/",
+                "https://example.edu/cs120/",  # duplicate should be deduped
+                "https://example.edu/broken/",
+                "https://example.edu/math240/",
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["results"]) == 3
+    assert body["succeeded"] == 2
+    assert body["failed"] == 1
+    assert body["courses_created"] == 2
+    assert body["total_events_added"] == 2
+
+    codes = {c["code"] for c in client.get("/api/courses").json()}
+    assert codes == {"CSE 120", "MATH 240"}

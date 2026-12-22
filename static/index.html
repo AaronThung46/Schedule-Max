@@ -45,10 +45,16 @@
       </div>
 
       <div class="topbar-right">
-        <span id="llmStatusPill" class="status-pill" title="LLM extraction status">
+        <button id="llmStatusPill" class="status-pill status-pill-btn" title="Configure your AI API key (BYOK)" type="button">
           <span class="status-dot"></span>
           <span class="status-label">Checking…</span>
-        </span>
+        </button>
+        <button id="openSettingsBtn" class="icon-btn" title="AI Provider Settings (Bring Your Own Key)" aria-label="AI Provider Settings">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
         <button id="themeToggleBtn" class="icon-btn" title="Toggle dark mode" aria-label="Toggle dark mode">
           <svg id="themeIconSun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="4"></circle>
@@ -130,6 +136,14 @@
 
         <!-- Utility Footer -->
         <div class="sidebar-footer">
+          <button id="recheckAllBtn" class="btn btn-secondary btn-block hidden" title="Re-fetch saved professor URLs and detect deadline changes">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <polyline points="1 20 1 14 7 14"></polyline>
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+            </svg>
+            Re-check Sources
+          </button>
           <button id="loadDemoBtn" class="btn btn-secondary btn-block">Load Demo Term</button>
           <button id="clearAllBtn" class="btn btn-ghost-danger btn-block hidden">Clear All Courses</button>
         </div>
@@ -169,9 +183,11 @@
         <!-- Optional LLM Notice Banner -->
         <div id="llmBanner" class="notice-banner hidden">
           <div>
-            <strong>Tip:</strong> Add a <code>GEMINI_API_KEY</code> or <code>OPENAI_API_KEY</code> in your
-            <code>.env</code> file to automatically scrape dates from professor websites and syllabus PDFs.
-            You can preview everything right now with the demo term!
+            <strong>No AI key connected yet.</strong> Click
+            <button type="button" class="link-btn" id="bannerOpenSettingsBtn"><strong>Settings</strong></button>
+            to paste your own free Gemini/OpenAI key (stored only in your browser), or use the
+            <button type="button" class="link-btn" id="bannerOpenPromptBtn"><strong>AI Prompt</strong></button>
+            tab to copy &amp; paste with ChatGPT, Gemini, or Claude!
           </div>
           <button id="bannerDismissBtn" class="icon-btn" aria-label="Dismiss notice">✕</button>
         </div>
@@ -260,6 +276,11 @@
         <div id="drawerDescriptionWrap" class="drawer-section">
           <h3 class="detail-label">Notes</h3>
           <p id="drawerDescription" class="drawer-description"></p>
+        </div>
+
+        <div id="drawerChangesWrap" class="drawer-section hidden">
+          <h3 class="detail-label">Change History</h3>
+          <div id="drawerChangesList" class="change-history-list"></div>
         </div>
       </div>
 
@@ -352,14 +373,60 @@
     </div>
 
     <div class="modal-tabs" role="tablist">
-      <button class="modal-tab active" data-tab="url" role="tab">From URL(s)</button>
+      <button class="modal-tab active" data-tab="batch" role="tab">Group Import</button>
+      <button class="modal-tab" data-tab="url" role="tab">Single Course</button>
       <button class="modal-tab" data-tab="pdf" role="tab">Upload PDF</button>
+      <button class="modal-tab" data-tab="prompt" role="tab">AI Prompt</button>
       <button class="modal-tab" data-tab="manual" role="tab">Manual Event</button>
     </div>
 
     <div class="modal-body">
+      <!-- Tab: Group / Batch Import (All Classes at Once) -->
+      <form id="batchIngestForm" class="tab-panel" data-panel="batch">
+        <p class="modal-hint">
+          Paste <strong>one website link per class</strong> (up to 12 classes). Schedule Max imports
+          every course in one run—auto-detecting each course code, name, professor, and color.
+        </p>
+
+        <div id="batchNoKeyWarning" class="form-feedback warning hidden">
+          Group import requires an AI API key. Click
+          <button type="button" class="link-btn" id="batchOpenSettingsBtn"><strong>Settings</strong></button>
+          to add your key, or use the
+          <button type="button" class="link-btn" id="batchOpenPromptBtn"><strong>AI Prompt</strong></button>
+          tab instead.
+        </div>
+
+        <div class="form-row">
+          <label for="batchTermInput">Term label <span class="muted">(optional)</span></label>
+          <input id="batchTermInput" type="text" placeholder="e.g. Fall 2026" />
+        </div>
+
+        <div class="form-row">
+          <label for="batchUrlsTextarea">Professor website URLs <span class="muted">(one class per line)</span></label>
+          <textarea
+            id="batchUrlsTextarea"
+            rows="5"
+            placeholder="https://example.edu/cs120/&#10;https://example.edu/cs123/&#10;https://example.edu/math240/&#10;https://example.edu/bio115/"
+            required
+          ></textarea>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="batchFollowLinksCheckbox" type="checkbox" checked />
+          <span>Follow linked syllabus/schedule pages &amp; PDFs (up to 4 per class)</span>
+        </label>
+
+        <div id="batchFormFeedback" class="form-feedback hidden"></div>
+        <div id="batchResultsList" class="batch-results-list hidden"></div>
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+          <button id="batchSubmitBtn" type="submit" class="btn btn-primary">Import All Classes</button>
+        </div>
+      </form>
+
       <!-- Tab: URL Scraping -->
-      <form id="urlIngestForm" class="tab-panel" data-panel="url">
+      <form id="urlIngestForm" class="tab-panel hidden" data-panel="url">
         <div class="form-row">
           <label for="urlCourseSelect">Target course</label>
           <select id="urlCourseSelect">
@@ -449,6 +516,79 @@
         </div>
       </form>
 
+      <!-- Tab: Zero-Key Copy Prompt / Paste JSON -->
+      <div id="promptIngestPanel" class="tab-panel hidden" data-panel="prompt">
+        <p class="modal-hint">
+          No API key needed! Prepare a clean prompt from a professor’s website or PDF, paste it into
+          <strong>ChatGPT, Gemini, or Claude</strong>, then paste the JSON reply below.
+        </p>
+
+        <div class="form-row">
+          <label for="promptSourceType">Step 1: Choose source</label>
+          <select id="promptSourceType">
+            <option value="url">Professor website URL(s)</option>
+            <option value="pdf">Upload syllabus PDF</option>
+          </select>
+        </div>
+
+        <div id="promptUrlInputs" class="form-row">
+          <textarea
+            id="promptUrlsTextarea"
+            rows="2"
+            placeholder="https://cs.example.edu/~prof/cs320/"
+          ></textarea>
+          <label class="checkbox-row" style="margin-top: 4px;">
+            <input id="promptFollowLinks" type="checkbox" checked />
+            <span>Follow linked syllabus/schedule pages &amp; PDFs</span>
+          </label>
+        </div>
+
+        <div id="promptPdfInputs" class="form-row hidden">
+          <input id="promptPdfFile" type="file" accept=".pdf,application/pdf" />
+        </div>
+
+        <div class="prompt-build-row">
+          <button type="button" id="buildPromptBtn" class="btn btn-secondary btn-sm">Prepare Prompt</button>
+          <button type="button" id="copyPromptBtn" class="btn btn-primary btn-sm hidden">Copy Prompt</button>
+          <span id="promptStatsLabel" class="muted"></span>
+        </div>
+
+        <textarea
+          id="generatedPromptBox"
+          class="mono-textarea hidden"
+          rows="5"
+          readonly
+          aria-label="Generated AI prompt"
+        ></textarea>
+
+        <form id="jsonIngestForm" class="stack-form">
+          <div class="form-row">
+            <label for="jsonCourseSelect">Step 2: Target course</label>
+            <select id="jsonCourseSelect">
+              <option value="">+ Create new course automatically</option>
+            </select>
+          </div>
+
+          <div class="form-row">
+            <label for="pastedJsonTextarea">Paste JSON response from your AI chat</label>
+            <textarea
+              id="pastedJsonTextarea"
+              rows="5"
+              class="mono-textarea"
+              placeholder='{"course_code_hint": "CS 320", "events": [...]}'
+              required
+            ></textarea>
+          </div>
+
+          <div id="promptFormFeedback" class="form-feedback hidden"></div>
+
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+            <button id="jsonSubmitBtn" type="submit" class="btn btn-primary">Import Events</button>
+          </div>
+        </form>
+      </div>
+
       <!-- Tab: Manual Event -->
       <form id="manualEventForm" class="tab-panel hidden" data-panel="manual">
         <div class="form-row">
@@ -497,6 +637,69 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
           <button id="manualSubmitBtn" type="submit" class="btn btn-primary">Add Event</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- AI Provider Settings Modal (BYOK) -->
+  <div id="settingsBackdrop" class="backdrop hidden"></div>
+  <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal-header">
+      <div>
+        <h2 id="settingsModalTitle">AI Provider Settings</h2>
+        <p class="modal-subtitle">Bring your own API key!</p>
+      </div>
+      <button id="closeSettingsBtn" class="icon-btn" aria-label="Close settings">✕</button>
+    </div>
+    <div class="modal-body">
+      <form id="byokForm" class="tab-panel">
+        <div class="privacy-note">
+          Your API key is saved <strong>only in this browser’s <code>localStorage</code></strong>. It is sent per
+          scrape request via HTTP headers and is never stored or logged on the server.
+        </div>
+
+        <div class="form-row">
+          <label for="byokPreset">Provider</label>
+          <select id="byokPreset">
+            <option value="gemini">Google Gemini (Recommended — free tier)</option>
+            <option value="openai">OpenAI</option>
+            <option value="groq">Groq (OpenAI-compatible — free tier)</option>
+            <option value="openrouter">OpenRouter (OpenAI-compatible)</option>
+            <option value="custom">Custom OpenAI-compatible endpoint</option>
+          </select>
+        </div>
+
+        <div class="form-row">
+          <label for="byokApiKey">API Key</label>
+          <div class="password-wrap">
+            <input id="byokApiKey" type="password" placeholder="Paste your API key here…" autocomplete="off" />
+            <button type="button" id="toggleByokKeyVis" class="btn btn-secondary btn-sm">Show</button>
+          </div>
+          <span id="byokHelpLink" class="field-hint">
+            Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a>
+          </span>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="byokModel">Model</label>
+            <input id="byokModel" type="text" value="gemini-3.5-flash" />
+          </div>
+          <div class="form-row" id="byokBaseUrlRow">
+            <label for="byokBaseUrl">Base URL</label>
+            <input id="byokBaseUrl" type="url" placeholder="https://api.openai.com/v1" />
+          </div>
+        </div>
+
+        <div id="byokFeedback" class="form-feedback hidden"></div>
+
+        <div class="modal-actions settings-actions">
+          <button type="button" id="clearByokBtn" class="btn btn-ghost-danger btn-sm">Clear Key</button>
+          <div class="settings-actions-right">
+            <button type="button" id="testByokBtn" class="btn btn-secondary btn-sm">Test Key</button>
+            <button type="submit" class="btn btn-primary btn-sm">Save in Browser</button>
+          </div>
         </div>
       </form>
     </div>

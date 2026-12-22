@@ -16,7 +16,7 @@ class Settings(BaseSettings):
 
     # LLM configuration
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash"
 
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
@@ -35,6 +35,9 @@ class Settings(BaseSettings):
 
     # Storage
     database_path: str = "data/schedule_max.db"
+
+    # Optional automatic background re-check interval in hours (0 = disabled)
+    auto_recheck_hours: float = 0.0
 
     def active_llm_provider(self) -> str | None:
         """Return the configured LLM provider name, or None if unavailable."""

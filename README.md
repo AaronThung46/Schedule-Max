@@ -2,16 +2,14 @@
 
 Consolidate exams, homework, quizzes, and projects from different professor websites and syllabus PDFs into one unified calendar and agenda.
 
-## Features (v1 — Focus A: Consolidated Calendar + Agenda)
-- **Month, Week, and Agenda views** with course color-coding, event-type filters, search, dark mode, and event detail drawer.
-- **Professor URL scraper** with SSRF-safe validation, HTML table-to-Markdown cleanup, and optional depth-1 crawling to linked syllabus/schedule pages and PDFs.
-- **Syllabus PDF upload** (up to 10 MB) for locked platforms like Canvas.
-- **Pluggable LLM structured extraction** supporting **Gemini** (`GEMINI_API_KEY`) and **OpenAI-compatible** APIs (`OPENAI_API_KEY`, Groq, OpenRouter, Ollama).
-- **Demo Term seeder** to preview the calendar immediately before configuring an API key.
-- SQLite schema prepped for upcoming phases:
-  - **B**: `.ics` calendar export (Google/Apple/Outlook)
-  - **C**: Review & edit workflow for low-confidence dates
-  - **D**: Automatic re-checking & deadline change detection
+## Features
+- **Consolidated Calendar & Agenda (`3.A`)** — Month, Week, and Agenda views with dark green theme, dark/light mode, course color-coding, event-type filters, live search, and event detail drawer.
+- **Professor URL Scraper & PDF Upload (`2.A` + `4.A`)** — SSRF-safe HTML/PDF fetching, table-to-Markdown cleanup, depth-1 discovery of linked syllabus/schedule pages & PDFs, and syllabus PDF upload (up to 10 MB).
+- **Pluggable LLM Extraction + BYOK** — Users can enter their own key right in the **Settings** modal (stored only in browser `localStorage`, sent per request via `X-LLM-*` headers for Gemini, OpenAI, Groq, OpenRouter, or custom OpenAI-compatible APIs) with a **Test Key** button. Local `.env` keys still work automatically as fallback.
+- **Zero-Key `AI Prompt` Mode** — Scrape any URL or PDF into a clean copy-paste prompt for ChatGPT/Gemini/Claude's free web chat, then paste the JSON reply straight onto the calendar.
+- **`.ics` Calendar Export (`3.B`)** — RFC 5545 export for Google, Apple, and Outlook Calendar (full filtered calendar, per-course, or single-event downloads).
+- **Review & Edit Workflow (`3.C`)** — Dedicated **Review** tab for low/medium-confidence scraped dates with Approve, Approve All, inline Edit, Dismiss, and Restore.
+- **Re-check & Change Detection (`3.D`)** — One-click per-course or global source re-checks with content-hash gating (skips unchanged pages to save API quota), moved-deadline detection, change history log, and optional `AUTO_RECHECK_HOURS` background polling.
 
 ## Quick Start
 
