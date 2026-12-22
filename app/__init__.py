@@ -1,1 +1,1 @@
-"""Schedule Max — Consolidated course schedule web application."""
+"""Schedule Sync — Consolidated course schedule web application."""

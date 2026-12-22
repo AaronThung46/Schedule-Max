@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: schedule-max
+    name: schedule-sync
     runtime: docker
     plan: free
     healthCheckPath: /api/health

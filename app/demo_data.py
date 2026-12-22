@@ -42,7 +42,7 @@ def seed_demo_term(db: Database) -> dict:
             source_type="url",
             url=cdata["source_url"],
             last_status="demo",
-            raw_excerpt="Seeded sample course schedule for previewing Schedule Max.",
+            raw_excerpt="Seeded sample course schedule for previewing Schedule Sync.",
         )
         enriched = [
             {

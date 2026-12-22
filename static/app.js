@@ -1,4 +1,4 @@
-/* Schedule Max — Consolidated Calendar & Agenda Frontend */
+/* Schedule Sync — Consolidated Calendar & Agenda Frontend */
 
 const BYOK_STORAGE_KEY = "schedule-max-byok";
 
@@ -1711,7 +1711,7 @@ function wireEvents() {
   document.getElementById("emptyDemoBtn").addEventListener("click", handleLoadDemo);
 
   document.getElementById("clearAllBtn").addEventListener("click", async () => {
-    if (!confirm("Remove all courses and events from Schedule Max?")) return;
+    if (!confirm("Remove all courses and events from Schedule Sync?")) return;
     try {
       await apiJson("/api/reset", { method: "DELETE" });
       state.visibleCourseIds.clear();
@@ -1736,8 +1736,8 @@ function wireEvents() {
     try {
       await exportIcsEvents({
         events: visible,
-        calendarName: "Schedule Max",
-        filename: "schedule-max.ics",
+        calendarName: "Schedule Sync",
+        filename: "schedule-sync.ics",
         sqliteUrl: buildFilteredExportUrl(),
       });
       showToast(`Exported ${visible.length} event(s) to .ics`, "success");

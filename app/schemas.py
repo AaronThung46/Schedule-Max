@@ -408,8 +408,8 @@ class StatelessExportEvent(BaseModel):
 
 
 class StatelessIcsExportRequest(BaseModel):
-    calendar_name: str = "Schedule Max"
-    filename: str = "schedule-max.ics"
+    calendar_name: str = "Schedule Sync"
+    filename: str = "schedule-sync.ics"
     events: list[StatelessExportEvent] = Field(default_factory=list)
 
 

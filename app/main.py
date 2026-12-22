@@ -1,4 +1,4 @@
-"""FastAPI backend for Schedule Max."""
+"""FastAPI backend for Schedule Sync."""
 
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ from app.scraper import (
     validate_safe_url,
 )
 
-logger = logging.getLogger("schedule_max")
+logger = logging.getLogger("schedule_sync")
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -255,7 +255,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
                     await bg_task
 
     app = FastAPI(
-        title="Schedule Max",
+        title="Schedule Sync",
         description="Consolidate course schedules, exams, and assignments from professor websites and syllabus PDFs.",
         version="0.1.0",
         lifespan=lifespan,
@@ -456,8 +456,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             search=search,
         )
 
-        cal_name = "Schedule Max"
-        filename = "schedule-max.ics"
+        cal_name = "Schedule Sync"
+        filename = "schedule-sync.ics"
         if parsed_course_ids and len(parsed_course_ids) == 1:
             course = app_db.get_course(parsed_course_ids[0])
             if course:

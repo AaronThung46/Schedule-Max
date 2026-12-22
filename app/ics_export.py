@@ -1,4 +1,4 @@
-"""RFC 5545 (.ics) iCalendar export builder for Schedule Max."""
+"""RFC 5545 (.ics) iCalendar export builder for Schedule Sync."""
 
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ def safe_ics_filename(name: str) -> str:
     """Produce a safe download filename ending in .ics."""
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", name.strip()).strip("-.")
     if not slug:
-        slug = "schedule-max"
+        slug = "schedule-sync"
     if not slug.lower().endswith(".ics"):
         slug = f"{slug}.ics"
     return slug
@@ -86,7 +86,7 @@ def _build_description(ev: dict) -> str:
 
 def _format_event_lines(ev: dict, dtstamp: str) -> list[str]:
     uid_key = ev.get("fingerprint") or f"event-{ev['id']}"
-    uid = f"schedule-max-{uid_key}@schedule-max.local"
+    uid = f"schedule-sync-{uid_key}@schedule-sync.local"
 
     summary = f"[{ev['course_code']}] {ev['title']}"
     description = _build_description(ev)
@@ -137,13 +137,13 @@ def _format_event_lines(ev: dict, dtstamp: str) -> list[str]:
     return lines
 
 
-def events_to_ics(events: list[dict], calendar_name: str = "Schedule Max") -> str:
+def events_to_ics(events: list[dict], calendar_name: str = "Schedule Sync") -> str:
     """Serialize a list of event dicts into an RFC 5545 .ics calendar string."""
     dtstamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
-        "PRODID:-//Schedule Max//Course Schedule Consolidator//EN",
+        "PRODID:-//Schedule Sync//Course Schedule Consolidator//EN",
         "CALSCALE:GREGORIAN",
         "METHOD:PUBLISH",
         f"X-WR-CALNAME:{escape_ics_text(calendar_name)}",

@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     scraper_max_upload_bytes: int = 10 * 1024 * 1024  # 10 MB for uploaded PDFs
     scraper_timeout_seconds: float = 15.0
     scraper_user_agent: str = (
-        "ScheduleMax/0.1 (+course-schedule-consolidator; respectful-fetch)"
+        "ScheduleSync/0.1 (+course-schedule-consolidator; respectful-fetch)"
     )
 
     # Storage mode: "sqlite" (local single-user DB) or "browser" (stateless server; browser localStorage)

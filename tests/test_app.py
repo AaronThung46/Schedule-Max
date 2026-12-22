@@ -1,4 +1,4 @@
-"""Tests for Schedule Max API, scraper, extractor parsing, and database."""
+"""Tests for Schedule Sync API, scraper, extractor parsing, and database."""
 
 from __future__ import annotations
 
@@ -219,7 +219,7 @@ def test_parse_llm_batch_repairs_unescaped_quotes_and_markdown_urls() -> None:
 def test_api_index_and_status(client: TestClient) -> None:
     r = client.get("/")
     assert r.status_code == 200
-    assert "Schedule Max" in r.text
+    assert "Schedule Sync" in r.text
 
     status = client.get("/api/status").json()
     assert status["llm_configured"] is False
@@ -323,7 +323,7 @@ def test_ics_export_escaping_folding_and_late_night_clamp() -> None:
     # All-day event uses exclusive next-day DTEND
     assert "DTSTART;VALUE=DATE:20261112" in ics
     assert "DTEND;VALUE=DATE:20261113" in ics
-    assert "UID:schedule-max-abc123@schedule-max.local" in ics
+    assert "UID:schedule-sync-abc123@schedule-sync.local" in ics
 
 
 def test_api_export_ics_endpoints(client: TestClient) -> None:
@@ -335,7 +335,7 @@ def test_api_export_ics_endpoints(client: TestClient) -> None:
     full_resp = client.get("/api/export/ics")
     assert full_resp.status_code == 200
     assert full_resp.headers["content-type"].startswith("text/calendar")
-    assert "schedule-max.ics" in full_resp.headers["content-disposition"]
+    assert "schedule-sync.ics" in full_resp.headers["content-disposition"]
     assert full_resp.text.count("BEGIN:VEVENT") > 10
 
     # Per-course export
