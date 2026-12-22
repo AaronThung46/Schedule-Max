@@ -13,13 +13,13 @@ Confidence = Literal["high", "medium", "low"]
 ReviewStatus = Literal["approved", "needs_review", "dismissed"]
 
 COURSE_COLOR_PALETTE = [
-    "#4f46e5",  # indigo
+    "#166534",  # dark green
     "#0891b2",  # cyan
-    "#059669",  # emerald
+    "#2563eb",  # blue
     "#d97706",  # amber
     "#e11d48",  # rose
-    "#7c3aed",  # violet
-    "#2563eb",  # blue
+    "#0f766e",  # teal
+    "#475569",  # slate
     "#db2777",  # pink
 ]
 
@@ -145,6 +145,34 @@ class EventCreate(BaseModel):
     review_status: ReviewStatus = "approved"
 
 
+class EventUpdate(BaseModel):
+    course_id: int | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    event_type: EventType | None = None
+    due_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    due_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    end_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    location: str | None = Field(default=None, max_length=160)
+    weight: str | None = Field(default=None, max_length=40)
+    description: str | None = Field(default=None, max_length=1000)
+    source_url: str | None = Field(default=None, max_length=500)
+    confidence: Confidence | None = None
+    review_status: ReviewStatus | None = None
+
+    @field_validator("due_time", "end_date", "location", "weight", "description", "source_url", mode="before")
+    @classmethod
+    def empty_str_to_none(cls, value: str | None) -> str | None:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped if stripped else None
+        return value
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def strip_title(cls, value: str | None) -> str | None:
+        return value.strip() if isinstance(value, str) else value
+
+
 class EventOut(BaseModel):
     id: int
     course_id: int
@@ -203,3 +231,4 @@ class StatusResponse(BaseModel):
     total_events: int
     upcoming_exams: int
     due_this_week: int
+    needs_review_count: int = 0

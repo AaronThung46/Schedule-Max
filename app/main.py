@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -20,6 +21,7 @@ from app.schemas import (
     CourseUpdate,
     EventCreate,
     EventOut,
+    EventUpdate,
     IngestResponse,
     StatusResponse,
     UrlIngestRequest,
@@ -117,6 +119,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         start_date: str | None = Query(default=None),
         end_date: str | None = Query(default=None),
         search: str | None = Query(default=None),
+        include_dismissed: bool = Query(default=False),
     ) -> list[dict]:
         parsed_course_ids: list[int] | None = None
         if course_ids:
@@ -135,6 +138,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             start_date=start_date,
             end_date=end_date,
             search=search,
+            include_dismissed=include_dismissed,
         )
 
     @app.post("/api/events", response_model=EventOut, status_code=201)
@@ -160,6 +164,34 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             if ev["title"] == payload.title.strip() and ev["due_date"] == payload.due_date:
                 return ev
         return events[-1]
+
+    @app.patch("/api/events/{event_id}", response_model=EventOut)
+    async def update_event(event_id: int, payload: EventUpdate) -> dict:
+        updates = payload.model_dump(exclude_unset=True)
+        if "course_id" in updates and updates["course_id"] is not None:
+            if not app_db.get_course(updates["course_id"]):
+                raise HTTPException(status_code=404, detail="Target course not found.")
+        try:
+            updated = app_db.update_event(event_id, updates)
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Another event with the same course, type, title, and date already exists.",
+            ) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="Event not found.")
+        return updated
+
+    @app.post("/api/events/approve-all")
+    async def approve_all_events(course_ids: str | None = Query(default=None)) -> dict:
+        parsed_course_ids: list[int] | None = None
+        if course_ids:
+            try:
+                parsed_course_ids = [int(x.strip()) for x in course_ids.split(",") if x.strip()]
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid course_ids parameter.") from exc
+        count = app_db.approve_all_pending(course_ids=parsed_course_ids)
+        return {"approved_count": count}
 
     @app.delete("/api/events/{event_id}")
     async def delete_event(event_id: int) -> dict:
@@ -303,7 +335,9 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             grouped: dict[int | None, list[dict]] = {}
             for ev in batch.events:
                 ev_dict = ev.model_dump()
-                ev_dict["review_status"] = "approved"
+                ev_dict["review_status"] = (
+                    "approved" if ev_dict.get("confidence") == "high" else "needs_review"
+                )
                 sid = source_id_by_url.get(ev_dict.get("source_url") or "", primary_source_id)
                 grouped.setdefault(sid, []).append(ev_dict)
             for sid, items in grouped.items():
@@ -398,7 +432,13 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         events_added = 0
         events_skipped = 0
         if batch.events:
-            items = [{**ev.model_dump(), "review_status": "approved"} for ev in batch.events]
+            items = [
+                {
+                    **ev.model_dump(),
+                    "review_status": "approved" if ev.confidence == "high" else "needs_review",
+                }
+                for ev in batch.events
+            ]
             events_added, events_skipped = app_db.insert_events(course["id"], items, source_id=source_id)
 
         refreshed_course = app_db.get_course(course["id"])

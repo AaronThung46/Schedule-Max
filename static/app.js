@@ -3,13 +3,15 @@
 const state = {
   courses: [],
   events: [],
+  dismissedEvents: [],
   status: null,
-  view: "month", // "month" | "week" | "agenda"
+  view: "month", // "month" | "week" | "agenda" | "review"
   anchorDate: new Date(),
   visibleCourseIds: new Set(),
   activeTypes: new Set(["exam", "hw", "quiz", "project", "other"]),
   searchQuery: "",
   selectedEvent: null,
+  drawerEditing: false,
   bannerDismissed: false,
 };
 
@@ -154,16 +156,17 @@ async function apiJson(url, options = {}) {
 }
 
 async function refreshAll() {
-  const [status, courses, events] = await Promise.all([
+  const [status, courses, allEvents] = await Promise.all([
     apiJson("/api/status"),
     apiJson("/api/courses"),
-    apiJson("/api/events"),
+    apiJson("/api/events?include_dismissed=true"),
   ]);
 
   const previousCourseIds = new Set(state.courses.map((c) => c.id));
   state.status = status;
   state.courses = courses;
-  state.events = events;
+  state.events = allEvents.filter((ev) => ev.review_status !== "dismissed");
+  state.dismissedEvents = allEvents.filter((ev) => ev.review_status === "dismissed");
 
   // Auto-select newly added courses
   for (const c of courses) {
@@ -216,6 +219,11 @@ function renderStatus() {
   document.getElementById("statDueWeek").textContent = s.due_this_week;
   document.getElementById("statUpcomingExams").textContent = s.upcoming_exams;
   document.getElementById("courseCountLabel").textContent = s.total_courses;
+
+  const badge = document.getElementById("reviewTabBadge");
+  const reviewCount = s.needs_review_count || 0;
+  badge.textContent = reviewCount;
+  badge.classList.toggle("hidden", reviewCount === 0);
 
   const pill = document.getElementById("llmStatusPill");
   const label = pill.querySelector(".status-label");
@@ -332,6 +340,7 @@ function renderCourseDropdowns() {
   const urlSel = document.getElementById("urlCourseSelect");
   const pdfSel = document.getElementById("pdfCourseSelect");
   const manSel = document.getElementById("manualCourseSelect");
+  const editSel = document.getElementById("editEventCourse");
 
   const optionsHtml = state.courses
     .map((c) => `<option value="${c.id}">${escapeHtml(c.code)} — ${escapeHtml(c.name)}</option>`)
@@ -340,14 +349,17 @@ function renderCourseDropdowns() {
   const prevUrl = urlSel.value;
   const prevPdf = pdfSel.value;
   const prevMan = manSel.value;
+  const prevEdit = editSel ? editSel.value : "";
 
   urlSel.innerHTML = `<option value="">+ Create new course automatically</option>${optionsHtml}`;
   pdfSel.innerHTML = `<option value="">+ Create new course automatically</option>${optionsHtml}`;
   manSel.innerHTML = optionsHtml || `<option value="">Add a course first</option>`;
+  if (editSel) editSel.innerHTML = optionsHtml;
 
   if (prevUrl) urlSel.value = prevUrl;
   if (prevPdf) pdfSel.value = prevPdf;
   if (prevMan) manSel.value = prevMan;
+  if (editSel && prevEdit) editSel.value = prevEdit;
 
   toggleNewCourseFields("url");
   toggleNewCourseFields("pdf");
@@ -374,6 +386,8 @@ function updatePeriodLabel() {
     const sFmt = ws.toLocaleDateString(undefined, { month: "short", day: "numeric" });
     const eFmt = we.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
     label.textContent = `${sFmt} – ${eFmt}`;
+  } else if (state.view === "review") {
+    label.textContent = "Review & Verify Events";
   } else {
     label.textContent = "All Scheduled Events";
   }
@@ -386,12 +400,14 @@ function renderActiveView() {
   const monthEl = document.getElementById("monthView");
   const weekEl = document.getElementById("weekView");
   const agendaEl = document.getElementById("agendaView");
+  const reviewEl = document.getElementById("reviewView");
 
   const hasCourses = state.courses.length > 0;
   emptyEl.classList.toggle("hidden", hasCourses);
   monthEl.classList.toggle("hidden", !hasCourses || state.view !== "month");
   weekEl.classList.toggle("hidden", !hasCourses || state.view !== "week");
   agendaEl.classList.toggle("hidden", !hasCourses || state.view !== "agenda");
+  reviewEl.classList.toggle("hidden", !hasCourses || state.view !== "review");
 
   if (!hasCourses) return;
 
@@ -400,6 +416,8 @@ function renderActiveView() {
     renderMonthView(monthEl, events);
   } else if (state.view === "week") {
     renderWeekView(weekEl, events);
+  } else if (state.view === "review") {
+    renderReviewView(reviewEl, events);
   } else {
     renderAgendaView(agendaEl, events);
   }
@@ -440,6 +458,7 @@ function renderMonthView(container, events) {
     const pillsHtml = visible
       .map((ev) => {
         const timeShort = ev.due_time ? `<span class="event-pill-time">${formatTime12(ev.due_time).replace(" ", "")}</span>` : "";
+        const reviewDot = ev.review_status === "needs_review" ? `<span class="review-dot" title="Needs review"></span>` : "";
         return `
           <button
             class="event-pill type-${escapeHtml(ev.event_type)}"
@@ -447,6 +466,7 @@ function renderMonthView(container, events) {
             data-event-id="${ev.id}"
             title="${escapeHtml(ev.course_code + " • " + ev.title)}"
           >
+            ${reviewDot}
             <span class="event-pill-code">${escapeHtml(ev.course_code)}</span>
             <span class="event-pill-title">${escapeHtml(ev.title)}</span>
             ${timeShort}
@@ -599,6 +619,7 @@ function renderAgendaView(container, events) {
                 <div class="agenda-sub">${subParts.join(" · ")}</div>
               </div>
               <div class="agenda-right">
+                ${ev.review_status === "needs_review" ? `<span class="badge badge-review">Needs review</span>` : ""}
                 <span class="badge badge-course" style="color:${escapeHtml(ev.course_color)}">${escapeHtml(ev.course_code)}</span>
                 <span class="badge badge-${escapeHtml(ev.event_type)}">${escapeHtml(typeLabel)}</span>
                 ${ev.weight ? `<span class="badge badge-weight">${escapeHtml(ev.weight)}</span>` : ""}
@@ -623,6 +644,129 @@ function renderAgendaView(container, events) {
   bindEventClicks(container);
 }
 
+function renderReviewView(container, events) {
+  const pending = events.filter((ev) => ev.review_status === "needs_review");
+  const dismissed = state.dismissedEvents;
+
+  const headerHtml = `
+    <div class="review-header-bar">
+      <div>
+        <strong>${pending.length} event${pending.length === 1 ? "" : "s"} awaiting review</strong>
+        <p>Low- and medium-confidence dates extracted by AI are queued here so you can verify, edit, or dismiss them.</p>
+      </div>
+      ${pending.length > 0 ? `<button id="approveAllBtn" class="btn btn-primary btn-sm">Approve All (${pending.length})</button>` : ""}
+    </div>
+  `;
+
+  const pendingHtml = pending.length
+    ? pending
+        .map((ev) => {
+          const typeLabel = TYPE_LABELS[ev.event_type] || "Other";
+          const timeLabel = ev.due_time ? ` · ${formatTime12(ev.due_time)}` : "";
+          return `
+            <div class="review-card" style="--ev-color: ${escapeHtml(ev.course_color)}">
+              <div class="review-card-info">
+                <div class="agenda-title-row">
+                  <span class="review-card-title">${escapeHtml(ev.title)}</span>
+                  <span class="badge badge-review">Needs review</span>
+                  <span class="badge badge-${escapeHtml(ev.event_type)}">${escapeHtml(typeLabel)}</span>
+                </div>
+                <div class="review-card-meta">
+                  <strong style="color:${escapeHtml(ev.course_color)}">${escapeHtml(ev.course_code)}</strong>
+                  <span>${formatReadableDate(ev.due_date)}${timeLabel}</span>
+                  <span>Confidence: <span class="confidence-${ev.confidence}">${escapeHtml(ev.confidence)}</span></span>
+                  ${ev.weight ? `<span>Weight: ${escapeHtml(ev.weight)}</span>` : ""}
+                </div>
+              </div>
+              <div class="review-card-actions">
+                <button class="btn btn-primary btn-sm" data-review-status="approved" data-review-id="${ev.id}">Approve</button>
+                <button class="btn btn-secondary btn-sm" data-review-edit="${ev.id}">Edit</button>
+                <button class="btn btn-ghost-danger btn-sm" data-review-status="dismissed" data-review-id="${ev.id}">Dismiss</button>
+              </div>
+            </div>
+          `;
+        })
+        .join("")
+    : `
+      <div class="empty-state" style="padding: 36px 20px;">
+        <h2>All caught up</h2>
+        <p>Every visible event has been approved. You can still click any event on the calendar to edit its details or flag it for review.</p>
+      </div>
+    `;
+
+  const dismissedHtml = dismissed.length
+    ? `
+      <details class="dismissed-section">
+        <summary>Dismissed events (${dismissed.length}) — hidden from calendar &amp; .ics export</summary>
+        <div class="dismissed-list">
+          ${dismissed
+            .map(
+              (ev) => `
+              <div class="review-card is-dismissed" style="--ev-color: ${escapeHtml(ev.course_color)}">
+                <div class="review-card-info">
+                  <div class="agenda-title-row">
+                    <span class="review-card-title">${escapeHtml(ev.title)}</span>
+                    <span class="badge badge-dismissed">Dismissed</span>
+                  </div>
+                  <div class="review-card-meta">
+                    <strong>${escapeHtml(ev.course_code)}</strong>
+                    <span>${formatShortDate(ev.due_date)}</span>
+                  </div>
+                </div>
+                <div class="review-card-actions">
+                  <button class="btn btn-secondary btn-sm" data-review-status="approved" data-review-id="${ev.id}">Restore</button>
+                </div>
+              </div>
+            `
+            )
+            .join("")}
+        </div>
+      </details>
+    `
+    : "";
+
+  container.innerHTML = headerHtml + pendingHtml + dismissedHtml;
+
+  const approveAllBtn = document.getElementById("approveAllBtn");
+  if (approveAllBtn) {
+    approveAllBtn.addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/events/approve-all", { method: "POST" });
+        showToast(`Approved ${res.approved_count} event(s)`, "success");
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  }
+
+  container.querySelectorAll("[data-review-status]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.reviewId);
+      const nextStatus = btn.dataset.reviewStatus;
+      try {
+        await apiJson(`/api/events/${id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ review_status: nextStatus }),
+        });
+        const label = nextStatus === "approved" ? "Approved event" : "Dismissed event";
+        showToast(label, "success");
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  });
+
+  container.querySelectorAll("[data-review-edit]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = Number(btn.dataset.reviewEdit);
+      const ev = state.events.find((x) => x.id === id);
+      if (ev) openDrawer(ev, true);
+    });
+  });
+}
+
 function bindEventClicks(container) {
   container.querySelectorAll("[data-event-id]").forEach((el) => {
     el.addEventListener("click", () => {
@@ -637,11 +781,47 @@ function bindEventClicks(container) {
 // Drawer & Modal
 // ---------------------------------------------------------------------------
 
-function openDrawer(ev) {
+function setDrawerEditMode(editing) {
+  state.drawerEditing = editing;
+  document.getElementById("drawerReadView").classList.toggle("hidden", editing);
+  document.getElementById("drawerEditForm").classList.toggle("hidden", !editing);
+  document.getElementById("toggleEditEventBtn").textContent = editing ? "Done" : "Edit";
+  document.getElementById("editFormFeedback").classList.add("hidden");
+
+  if (editing && state.selectedEvent) {
+    const ev = state.selectedEvent;
+    document.getElementById("editEventTitle").value = ev.title || "";
+    document.getElementById("editEventCourse").value = String(ev.course_id);
+    document.getElementById("editEventType").value = ev.event_type || "other";
+    document.getElementById("editEventDate").value = ev.due_date || "";
+    document.getElementById("editEventTime").value = ev.due_time || "";
+    document.getElementById("editEventWeight").value = ev.weight || "";
+    document.getElementById("editEventConfidence").value = ev.confidence || "medium";
+    document.getElementById("editEventStatus").value = ev.review_status || "approved";
+    document.getElementById("editEventLocation").value = ev.location || "";
+    document.getElementById("editEventSource").value = ev.source_url || "";
+    document.getElementById("editEventDescription").value = ev.description || "";
+  }
+}
+
+function openDrawer(ev, startEditing = false) {
   state.selectedEvent = ev;
+  const statusLabels = {
+    approved: "Approved",
+    needs_review: "Needs Review",
+    dismissed: "Dismissed",
+  };
+  const statusBadgeClass =
+    ev.review_status === "needs_review"
+      ? "badge-review"
+      : ev.review_status === "dismissed"
+        ? "badge-dismissed"
+        : "badge-approved";
+
   document.getElementById("drawerBadges").innerHTML = `
     <span class="badge badge-course" style="color:${escapeHtml(ev.course_color)}">${escapeHtml(ev.course_code)}</span>
     <span class="badge badge-${escapeHtml(ev.event_type)}">${escapeHtml(TYPE_LABELS[ev.event_type] || "Other")}</span>
+    <span class="badge ${statusBadgeClass}">${escapeHtml(statusLabels[ev.review_status] || "Approved")}</span>
   `;
   document.getElementById("drawerTitle").textContent = ev.title;
   document.getElementById("drawerCourse").textContent = ev.professor
@@ -665,6 +845,13 @@ function openDrawer(ev) {
   confEl.textContent = ev.confidence ? ev.confidence[0].toUpperCase() + ev.confidence.slice(1) : "Medium";
   confEl.className = `detail-value confidence-${ev.confidence || "medium"}`;
 
+  const revEl = document.getElementById("drawerReviewStatus");
+  revEl.textContent = statusLabels[ev.review_status] || "Approved";
+
+  document.getElementById("drawerApproveBtn").classList.toggle("hidden", ev.review_status === "approved");
+  document.getElementById("drawerFlagBtn").classList.toggle("hidden", ev.review_status === "needs_review");
+  document.getElementById("drawerDismissBtn").classList.toggle("hidden", ev.review_status === "dismissed");
+
   const sourceRow = document.getElementById("drawerSourceRow");
   const sourceLink = document.getElementById("drawerSourceLink");
   if (ev.source_url) {
@@ -679,12 +866,14 @@ function openDrawer(ev) {
   descWrap.classList.toggle("hidden", !ev.description);
   document.getElementById("drawerDescription").textContent = ev.description || "";
 
+  setDrawerEditMode(startEditing);
   document.getElementById("drawerBackdrop").classList.remove("hidden");
   document.getElementById("eventDrawer").classList.remove("hidden");
 }
 
 function closeDrawer() {
   state.selectedEvent = null;
+  state.drawerEditing = false;
   document.getElementById("drawerBackdrop").classList.add("hidden");
   document.getElementById("eventDrawer").classList.add("hidden");
 }
@@ -871,6 +1060,75 @@ function wireEvents() {
   // Drawer
   document.getElementById("closeDrawerBtn").addEventListener("click", closeDrawer);
   document.getElementById("drawerBackdrop").addEventListener("click", closeDrawer);
+  document.getElementById("toggleEditEventBtn").addEventListener("click", () => {
+    setDrawerEditMode(!state.drawerEditing);
+  });
+  document.getElementById("cancelEditEventBtn").addEventListener("click", () => {
+    setDrawerEditMode(false);
+  });
+
+  const updateDrawerStatus = async (newStatus, toastMsg) => {
+    if (!state.selectedEvent) return;
+    try {
+      const updated = await apiJson(`/api/events/${state.selectedEvent.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ review_status: newStatus }),
+      });
+      await refreshAll();
+      if (newStatus === "dismissed") {
+        closeDrawer();
+      } else {
+        openDrawer(updated, false);
+      }
+      showToast(toastMsg, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+  document.getElementById("drawerApproveBtn").addEventListener("click", () => {
+    updateDrawerStatus("approved", "Event approved");
+  });
+  document.getElementById("drawerFlagBtn").addEventListener("click", () => {
+    updateDrawerStatus("needs_review", "Flagged for review");
+  });
+  document.getElementById("drawerDismissBtn").addEventListener("click", () => {
+    updateDrawerStatus("dismissed", "Event dismissed");
+  });
+
+  document.getElementById("drawerEditForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.selectedEvent) return;
+    const payload = {
+      title: document.getElementById("editEventTitle").value.trim(),
+      course_id: Number(document.getElementById("editEventCourse").value),
+      event_type: document.getElementById("editEventType").value,
+      due_date: document.getElementById("editEventDate").value,
+      due_time: document.getElementById("editEventTime").value || null,
+      weight: document.getElementById("editEventWeight").value.trim() || null,
+      confidence: document.getElementById("editEventConfidence").value,
+      review_status: document.getElementById("editEventStatus").value,
+      location: document.getElementById("editEventLocation").value.trim() || null,
+      source_url: document.getElementById("editEventSource").value.trim() || null,
+      description: document.getElementById("editEventDescription").value.trim() || null,
+    };
+
+    try {
+      const updated = await apiJson(`/api/events/${state.selectedEvent.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      await refreshAll();
+      if (updated.review_status === "dismissed") {
+        closeDrawer();
+      } else {
+        openDrawer(updated, false);
+      }
+      showToast("Saved event changes", "success");
+    } catch (err) {
+      showFormFeedback("editFormFeedback", err.message, "error");
+    }
+  });
+
   document.getElementById("downloadEventIcsBtn").addEventListener("click", () => {
     if (!state.selectedEvent) return;
     triggerDownload(`/api/events/${state.selectedEvent.id}/ics`);

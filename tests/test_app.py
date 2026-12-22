@@ -309,3 +309,77 @@ def test_api_export_ics_endpoints(client: TestClient) -> None:
     assert ".ics" in single_resp.headers["content-disposition"]
 
     assert client.get("/api/events/99999/ics").status_code == 404
+
+
+def test_event_edit_review_dismiss_and_approve_all(client: TestClient) -> None:
+    client.post("/api/demo/load")
+
+    # Demo term seeds 1 low-confidence event as needs_review
+    status = client.get("/api/status").json()
+    assert status["needs_review_count"] == 1
+
+    events = client.get("/api/events").json()
+    target = next(ev for ev in events if ev["review_status"] == "needs_review")
+
+    # Edit title, date, clear time, and approve
+    patched = client.patch(
+        f"/api/events/{target['id']}",
+        json={
+            "title": "Updated Seminar Questions",
+            "due_date": "2026-12-28",
+            "due_time": "",
+            "review_status": "approved",
+        },
+    )
+    assert patched.status_code == 200
+    body = patched.json()
+    assert body["title"] == "Updated Seminar Questions"
+    assert body["due_date"] == "2026-12-28"
+    assert body["due_time"] is None
+    assert body["review_status"] == "approved"
+
+    assert client.get("/api/status").json()["needs_review_count"] == 0
+
+    # Dismiss hides event from default listing and .ics export
+    dismissed = client.patch(
+        f"/api/events/{target['id']}",
+        json={"review_status": "dismissed"},
+    )
+    assert dismissed.status_code == 200
+    active_ids = [ev["id"] for ev in client.get("/api/events").json()]
+    assert target["id"] not in active_ids
+
+    with_dismissed_ids = [
+        ev["id"] for ev in client.get("/api/events", params={"include_dismissed": "true"}).json()
+    ]
+    assert target["id"] in with_dismissed_ids
+
+    ics_text = client.get("/api/export/ics").text
+    assert "Updated Seminar Questions" not in ics_text
+
+    # Flag two events for review and approve all
+    first_two = client.get("/api/events").json()[:2]
+    for ev in first_two:
+        assert (
+            client.patch(f"/api/events/{ev['id']}", json={"review_status": "needs_review"}).status_code
+            == 200
+        )
+    assert client.get("/api/status").json()["needs_review_count"] == 2
+
+    bulk = client.post("/api/events/approve-all")
+    assert bulk.status_code == 200
+    assert bulk.json()["approved_count"] == 2
+    assert client.get("/api/status").json()["needs_review_count"] == 0
+
+    # Duplicate update returns 409
+    ev_a, ev_b = first_two
+    dup_resp = client.patch(
+        f"/api/events/{ev_b['id']}",
+        json={
+            "course_id": ev_a["course_id"],
+            "title": ev_a["title"],
+            "event_type": ev_a["event_type"],
+            "due_date": ev_a["due_date"],
+        },
+    )
+    assert dup_resp.status_code == 409

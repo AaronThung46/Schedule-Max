@@ -397,6 +397,71 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
+    def update_event(self, event_id: int, updates: dict) -> dict | None:
+        """Update an event and recompute its deduplication fingerprint."""
+        existing = self.get_event(event_id)
+        if not existing:
+            return None
+
+        allowed = {
+            "course_id",
+            "title",
+            "event_type",
+            "due_date",
+            "due_time",
+            "end_date",
+            "location",
+            "weight",
+            "description",
+            "source_url",
+            "confidence",
+            "review_status",
+        }
+        filtered = {k: v for k, v in updates.items() if k in allowed}
+        if not filtered:
+            return existing
+
+        merged = {**existing, **filtered}
+        new_fp = compute_event_fingerprint(
+            course_id=int(merged["course_id"]),
+            title=str(merged["title"]),
+            due_date=str(merged["due_date"]),
+            event_type=str(merged["event_type"]),
+        )
+        filtered["fingerprint"] = new_fp
+        filtered["updated_at"] = utc_now_iso()
+
+        set_clause = ", ".join(f"{col} = ?" for col in filtered)
+        values = list(filtered.values()) + [event_id]
+        with self.connect() as conn:
+            conn.execute(f"UPDATE events SET {set_clause} WHERE id = ?", values)
+        return self.get_event(event_id)
+
+    def approve_all_pending(self, course_ids: list[int] | None = None) -> int:
+        """Approve all events currently marked needs_review."""
+        now = utc_now_iso()
+        with self.connect() as conn:
+            if course_ids:
+                placeholders = ",".join("?" for _ in course_ids)
+                cur = conn.execute(
+                    f"""
+                    UPDATE events
+                    SET review_status = 'approved', updated_at = ?
+                    WHERE review_status = 'needs_review' AND course_id IN ({placeholders})
+                    """,
+                    [now, *course_ids],
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE events
+                    SET review_status = 'approved', updated_at = ?
+                    WHERE review_status = 'needs_review'
+                    """,
+                    (now,),
+                )
+            return cur.rowcount
+
     def delete_event(self, event_id: int) -> bool:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
@@ -428,9 +493,13 @@ class Database:
                 """,
                 (today_str, week_end_str),
             ).fetchone()[0]
+            needs_review_count = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE review_status = 'needs_review'"
+            ).fetchone()[0]
         return {
             "total_courses": total_courses,
             "total_events": total_events,
             "upcoming_exams": upcoming_exams,
             "due_this_week": due_this_week,
+            "needs_review_count": needs_review_count,
         }

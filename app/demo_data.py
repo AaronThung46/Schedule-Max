@@ -223,7 +223,11 @@ def seed_demo_term(db: Database) -> dict:
             raw_excerpt="Seeded sample course schedule for previewing Schedule Max.",
         )
         enriched = [
-            {**ev, "source_url": cdata["source_url"], "review_status": "approved"}
+            {
+                **ev,
+                "source_url": cdata["source_url"],
+                "review_status": "needs_review" if ev.get("confidence") == "low" else "approved",
+            }
             for ev in cdata["events"]
         ]
         added, _ = db.insert_events(course["id"], enriched, source_id=source_id)

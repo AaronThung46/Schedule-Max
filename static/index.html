@@ -160,6 +160,9 @@
             <button class="view-btn active" data-view="month" role="tab" aria-selected="true">Month</button>
             <button class="view-btn" data-view="week" role="tab" aria-selected="false">Week</button>
             <button class="view-btn" data-view="agenda" role="tab" aria-selected="false">Agenda</button>
+            <button class="view-btn" data-view="review" role="tab" aria-selected="false">
+              Review<span id="reviewTabBadge" class="tab-badge hidden">0</span>
+            </button>
           </div>
         </div>
 
@@ -197,6 +200,7 @@
         <section id="monthView" class="calendar-container"></section>
         <section id="weekView" class="week-container hidden"></section>
         <section id="agendaView" class="agenda-container hidden"></section>
+        <section id="reviewView" class="review-container hidden"></section>
       </main>
     </div>
   </div>
@@ -206,47 +210,133 @@
   <aside id="eventDrawer" class="drawer hidden" aria-label="Event details">
     <div class="drawer-header">
       <div id="drawerBadges" class="drawer-badges"></div>
-      <button id="closeDrawerBtn" class="icon-btn" aria-label="Close details">✕</button>
+      <div class="drawer-header-actions">
+        <button id="toggleEditEventBtn" class="btn btn-secondary btn-sm">Edit</button>
+        <button id="closeDrawerBtn" class="icon-btn" aria-label="Close details">✕</button>
+      </div>
     </div>
     <div class="drawer-body">
-      <h2 id="drawerTitle" class="drawer-title"></h2>
-      <p id="drawerCourse" class="drawer-course"></p>
+      <div id="drawerReadView">
+        <h2 id="drawerTitle" class="drawer-title"></h2>
+        <p id="drawerCourse" class="drawer-course"></p>
 
-      <div class="detail-list">
-        <div class="detail-row">
-          <span class="detail-label">Due Date</span>
-          <span id="drawerDate" class="detail-value"></span>
+        <div class="detail-list">
+          <div class="detail-row">
+            <span class="detail-label">Due Date</span>
+            <span id="drawerDate" class="detail-value"></span>
+          </div>
+          <div class="detail-row" id="drawerTimeRow">
+            <span class="detail-label">Time</span>
+            <span id="drawerTime" class="detail-value"></span>
+          </div>
+          <div class="detail-row" id="drawerLocationRow">
+            <span class="detail-label">Location</span>
+            <span id="drawerLocation" class="detail-value"></span>
+          </div>
+          <div class="detail-row" id="drawerWeightRow">
+            <span class="detail-label">Grade Weight</span>
+            <span id="drawerWeight" class="detail-value"></span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-label">Confidence</span>
+            <span id="drawerConfidence" class="detail-value"></span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-label">Review Status</span>
+            <span id="drawerReviewStatus" class="detail-value"></span>
+          </div>
+          <div class="detail-row" id="drawerSourceRow">
+            <span class="detail-label">Source</span>
+            <a id="drawerSourceLink" class="detail-link" target="_blank" rel="noopener noreferrer"></a>
+          </div>
         </div>
-        <div class="detail-row" id="drawerTimeRow">
-          <span class="detail-label">Time</span>
-          <span id="drawerTime" class="detail-value"></span>
+
+        <div class="drawer-review-bar">
+          <button id="drawerApproveBtn" class="btn btn-primary btn-sm">Approve</button>
+          <button id="drawerFlagBtn" class="btn btn-secondary btn-sm">Needs Review</button>
+          <button id="drawerDismissBtn" class="btn btn-secondary btn-sm">Dismiss</button>
         </div>
-        <div class="detail-row" id="drawerLocationRow">
-          <span class="detail-label">Location</span>
-          <span id="drawerLocation" class="detail-value"></span>
-        </div>
-        <div class="detail-row" id="drawerWeightRow">
-          <span class="detail-label">Grade Weight</span>
-          <span id="drawerWeight" class="detail-value"></span>
-        </div>
-        <div class="detail-row">
-          <span class="detail-label">Confidence</span>
-          <span id="drawerConfidence" class="detail-value"></span>
-        </div>
-        <div class="detail-row" id="drawerSourceRow">
-          <span class="detail-label">Source</span>
-          <a id="drawerSourceLink" class="detail-link" target="_blank" rel="noopener noreferrer"></a>
+
+        <div id="drawerDescriptionWrap" class="drawer-section">
+          <h3 class="detail-label">Notes</h3>
+          <p id="drawerDescription" class="drawer-description"></p>
         </div>
       </div>
 
-      <div id="drawerDescriptionWrap" class="drawer-section">
-        <h3 class="detail-label">Notes</h3>
-        <p id="drawerDescription" class="drawer-description"></p>
-      </div>
+      <form id="drawerEditForm" class="drawer-edit-form hidden">
+        <div class="form-row">
+          <label for="editEventTitle">Title</label>
+          <input id="editEventTitle" type="text" required />
+        </div>
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="editEventCourse">Course</label>
+            <select id="editEventCourse" required></select>
+          </div>
+          <div class="form-row">
+            <label for="editEventType">Type</label>
+            <select id="editEventType">
+              <option value="exam">Exam</option>
+              <option value="hw">Homework</option>
+              <option value="quiz">Quiz</option>
+              <option value="project">Project</option>
+              <option value="lecture">Lecture</option>
+              <option value="other">Other</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="editEventDate">Due date</label>
+            <input id="editEventDate" type="date" required />
+          </div>
+          <div class="form-row">
+            <label for="editEventTime">Due time</label>
+            <input id="editEventTime" type="time" />
+          </div>
+          <div class="form-row">
+            <label for="editEventWeight">Weight</label>
+            <input id="editEventWeight" type="text" placeholder="e.g. 20%" />
+          </div>
+          <div class="form-row">
+            <label for="editEventConfidence">Confidence</label>
+            <select id="editEventConfidence">
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="editEventStatus">Review status</label>
+          <select id="editEventStatus">
+            <option value="approved">Approved</option>
+            <option value="needs_review">Needs Review</option>
+            <option value="dismissed">Dismissed</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label for="editEventLocation">Location</label>
+          <input id="editEventLocation" type="text" />
+        </div>
+        <div class="form-row">
+          <label for="editEventSource">Source URL</label>
+          <input id="editEventSource" type="url" placeholder="https://…" />
+        </div>
+        <div class="form-row">
+          <label for="editEventDescription">Notes</label>
+          <textarea id="editEventDescription" rows="3"></textarea>
+        </div>
+        <div id="editFormFeedback" class="form-feedback hidden"></div>
+        <div class="modal-actions">
+          <button type="button" id="cancelEditEventBtn" class="btn btn-secondary btn-sm">Cancel</button>
+          <button type="submit" id="saveEditEventBtn" class="btn btn-primary btn-sm">Save Changes</button>
+        </div>
+      </form>
     </div>
     <div class="drawer-footer">
-      <button id="downloadEventIcsBtn" class="btn btn-secondary">Download .ics</button>
-      <button id="deleteEventBtn" class="btn btn-ghost-danger">Delete Event</button>
+      <div class="drawer-footer-left">
+        <button id="downloadEventIcsBtn" class="btn btn-secondary btn-sm">Download .ics</button>
+      </div>
+      <button id="deleteEventBtn" class="btn btn-ghost-danger btn-sm">Delete Event</button>
     </div>
   </aside>
 
@@ -292,7 +382,7 @@
           </div>
           <div class="form-row">
             <label for="urlColor">Course color</label>
-            <input id="urlColor" type="color" value="#4f46e5" class="color-input" />
+            <input id="urlColor" type="color" value="#166534" class="color-input" />
           </div>
         </div>
 
