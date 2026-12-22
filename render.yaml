@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: schedule-max
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: STORAGE_MODE
+        value: browser
+      - key: AUTO_RECHECK_HOURS
+        value: "0"
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "20"
+      # Intentionally leave GEMINI_API_KEY / OPENAI_API_KEY unset so visitors
+      # bring their own key in Settings (BYOK) or use the AI Prompt tab.

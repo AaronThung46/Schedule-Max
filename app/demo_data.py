@@ -7,16 +7,61 @@ from datetime import date, timedelta
 from app.database import Database
 
 
-def seed_demo_term(db: Database) -> dict:
-    """Create 4 realistic courses with events anchored around today's date."""
+def build_demo_term_payload() -> dict:
+    """Return the demo term definition (courses + events) without writing to SQLite."""
     today = date.today()
 
     def rel(days: int) -> str:
         return (today + timedelta(days=days)).isoformat()
 
     term_label = f"Demo Term ({today.strftime('%b %Y')})"
+    return {
+        "term": term_label,
+        "courses": _demo_courses(rel),
+    }
 
-    demo_courses = [
+
+def seed_demo_term(db: Database) -> dict:
+    """Create 4 realistic courses with events anchored around today's date."""
+    payload = build_demo_term_payload()
+    term_label = payload["term"]
+    demo_courses = payload["courses"]
+
+    courses_created = 0
+    events_added = 0
+    for cdata in demo_courses:
+        course = db.create_course(
+            code=cdata["code"],
+            name=cdata["name"],
+            professor=cdata["professor"],
+            color=cdata["color"],
+            term=term_label,
+        )
+        source_id = db.record_source(
+            course_id=course["id"],
+            source_type="url",
+            url=cdata["source_url"],
+            last_status="demo",
+            raw_excerpt="Seeded sample course schedule for previewing Schedule Max.",
+        )
+        enriched = [
+            {
+                **ev,
+                "source_url": cdata["source_url"],
+                "review_status": "needs_review" if ev.get("confidence") == "low" else "approved",
+            }
+            for ev in cdata["events"]
+        ]
+        added, _ = db.insert_events(course["id"], enriched, source_id=source_id)
+        courses_created += 1
+        events_added += added
+
+    return {"courses_created": courses_created, "events_added": events_added}
+
+
+def _demo_courses(rel) -> list[dict]:
+    """Build demo courses relative to today's date."""
+    return [
         {
             "code": "CS 320",
             "name": "Algorithms & Data Structures",
@@ -204,34 +249,3 @@ def seed_demo_term(db: Database) -> dict:
             ],
         },
     ]
-
-    courses_created = 0
-    events_added = 0
-    for cdata in demo_courses:
-        course = db.create_course(
-            code=cdata["code"],
-            name=cdata["name"],
-            professor=cdata["professor"],
-            color=cdata["color"],
-            term=term_label,
-        )
-        source_id = db.record_source(
-            course_id=course["id"],
-            source_type="url",
-            url=cdata["source_url"],
-            last_status="demo",
-            raw_excerpt="Seeded sample course schedule for previewing Schedule Max.",
-        )
-        enriched = [
-            {
-                **ev,
-                "source_url": cdata["source_url"],
-                "review_status": "needs_review" if ev.get("confidence") == "low" else "approved",
-            }
-            for ev in cdata["events"]
-        ]
-        added, _ = db.insert_events(course["id"], enriched, source_id=source_id)
-        courses_created += 1
-        events_added += added
-
-    return {"courses_created": courses_created, "events_added": events_added}

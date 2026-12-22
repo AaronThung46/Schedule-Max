@@ -88,6 +88,8 @@ const state = {
   drawerEditing: false,
   bannerDismissed: false,
   lastPromptSourceUrls: [],
+  storageMode: "sqlite",
+  serverStatus: null,
 };
 
 const FIELD_LABELS = {
@@ -177,13 +179,31 @@ function escapeHtml(str) {
     .replace(/'/g, "&#39;");
 }
 
-function triggerDownload(url) {
+function triggerDownload(url, filename = null) {
   const link = document.createElement("a");
   link.href = url;
+  if (filename) link.download = filename;
   link.style.display = "none";
   document.body.appendChild(link);
   link.click();
   link.remove();
+}
+
+async function exportIcsEvents({ events, calendarName, filename, sqliteUrl }) {
+  if (state.storageMode !== "browser") {
+    triggerDownload(sqliteUrl);
+    return;
+  }
+  const resp = await fetch("/api/stateless/export/ics", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ calendar_name: calendarName, filename, events }),
+  });
+  if (!resp.ok) throw new Error(`Export failed (${resp.status})`);
+  const blob = await resp.blob();
+  const blobUrl = URL.createObjectURL(blob);
+  triggerDownload(blobUrl, filename);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
 }
 
 function buildFilteredExportUrl() {
@@ -218,7 +238,7 @@ function showToast(message, kind = "info") {
 // API helpers
 // ---------------------------------------------------------------------------
 
-async function apiJson(url, options = {}) {
+async function rawFetchJson(url, options = {}) {
   const byokHeaders = getByokHeaders();
   const baseHeaders = options.body && !(options.body instanceof FormData)
     ? { "Content-Type": "application/json", ...byokHeaders, ...(options.headers || {}) }
@@ -239,13 +259,189 @@ async function apiJson(url, options = {}) {
   return data;
 }
 
+async function handleBrowserModeApi(url, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
+  const path = url.split("?")[0];
+  const store = window.LocalStore;
+  const parseJsonBody = () => (options.body ? JSON.parse(options.body) : {});
+
+  // Courses & events CRUD
+  if (path === "/api/courses" && method === "GET") return store.listCourses();
+  const delCourse = path.match(/^\/api\/courses\/(\d+)$/);
+  if (delCourse && method === "DELETE") return store.deleteCourse(Number(delCourse[1]));
+
+  if (path === "/api/events" && method === "GET") {
+    return store.listEvents({ includeDismissed: url.includes("include_dismissed=true") });
+  }
+  if (path === "/api/events" && method === "POST") return store.createEvent(parseJsonBody());
+  if (path === "/api/events/approve-all" && method === "POST") return store.approveAll();
+
+  const evMatch = path.match(/^\/api\/events\/(\d+)$/);
+  if (evMatch && method === "PATCH") return store.updateEvent(Number(evMatch[1]), parseJsonBody());
+  if (evMatch && method === "DELETE") return store.deleteEvent(Number(evMatch[1]));
+
+  // Changes & reset
+  if (path === "/api/changes" && method === "GET") return store.listChanges(50);
+  const chMatch = path.match(/^\/api\/changes\/(\d+)$/);
+  if (chMatch && method === "DELETE") return store.deleteChange(Number(chMatch[1]));
+  if (path === "/api/reset" && method === "DELETE") return store.resetAll();
+
+  // Demo term (fetched from server definition, saved only in browser localStorage)
+  if (path === "/api/demo/load" && method === "POST") {
+    const demoPayload = await rawFetchJson("/api/stateless/demo");
+    return store.applyDemoPayload(demoPayload);
+  }
+
+  // Stateless ingestion -> saved into browser localStorage
+  if (path === "/api/ingest/urls" && method === "POST") {
+    const body = parseJsonBody();
+    const res = await rawFetchJson("/api/stateless/ingest/urls", options);
+    return store.applyStatelessIngest(body, res);
+  }
+  if (path === "/api/ingest/batch" && method === "POST") {
+    const body = parseJsonBody();
+    const res = await rawFetchJson("/api/stateless/ingest/batch", options);
+    let coursesCreated = 0;
+    let totalEventsAdded = 0;
+    const mapped = (res.results || []).map((item) => {
+      if (!item.ok || !item.result) {
+        return { url: item.url, ok: false, error: item.error || "Unknown error" };
+      }
+      const applied = store.applyStatelessIngest({ term: body.term || "Current Term" }, item.result);
+      coursesCreated++;
+      totalEventsAdded += applied.events_added;
+      return {
+        url: item.url,
+        ok: true,
+        course: applied.course,
+        pages_fetched: applied.pages_fetched,
+        pdfs_parsed: applied.pdfs_parsed,
+        events_added: applied.events_added,
+        events_skipped_duplicate: applied.events_skipped_duplicate,
+        warnings: applied.warnings,
+      };
+    });
+    return {
+      courses_created: coursesCreated,
+      succeeded: res.succeeded,
+      failed: res.failed,
+      total_events_added: totalEventsAdded,
+      results: mapped,
+    };
+  }
+  if (path === "/api/ingest/pdf" && method === "POST") {
+    const fd = options.body;
+    const meta = {
+      course_id: fd.get("course_id") || null,
+      course_code: fd.get("course_code") || null,
+      course_name: fd.get("course_name") || null,
+    };
+    const res = await rawFetchJson("/api/stateless/ingest/pdf", options);
+    return store.applyStatelessIngest(meta, res);
+  }
+  if (path === "/api/ingest/json" && method === "POST") {
+    const body = parseJsonBody();
+    const res = await rawFetchJson("/api/stateless/ingest/json", options);
+    return store.applyStatelessIngest(body, res);
+  }
+
+  // Stateless re-check -> reconciled locally in browser
+  const recheckMatch = path.match(/^\/api\/courses\/(\d+)\/recheck$/);
+  if (recheckMatch && method === "POST") {
+    const cid = Number(recheckMatch[1]);
+    const course = store.listCourses().find((c) => c.id === cid);
+    if (!course) throw new Error("Course not found.");
+    const sources = store.getRecheckableSources(cid);
+    if (!sources.length) {
+      return {
+        course_id: cid,
+        course_code: course.code,
+        sources_checked: 0,
+        sources_unchanged: 0,
+        sources_changed: 0,
+        events_added: 0,
+        events_updated: 0,
+        changes_detected: 0,
+        warnings: ["No re-checkable URL sources saved for this course."],
+      };
+    }
+    const res = await rawFetchJson("/api/stateless/recheck", {
+      method: "POST",
+      body: JSON.stringify({ course_code: course.code, course_name: course.name, sources }),
+    });
+    return store.applyRecheckResult(cid, res);
+  }
+
+  if (path === "/api/recheck-all" && method === "POST") {
+    const results = [];
+    for (const course of store.listCourses()) {
+      const sources = store.getRecheckableSources(course.id);
+      if (!sources.length) continue;
+      try {
+        const res = await rawFetchJson("/api/stateless/recheck", {
+          method: "POST",
+          body: JSON.stringify({ course_code: course.code, course_name: course.name, sources }),
+        });
+        results.push(store.applyRecheckResult(course.id, res));
+      } catch (err) {
+        results.push({
+          course_id: course.id,
+          course_code: course.code,
+          sources_checked: 0,
+          sources_unchanged: 0,
+          sources_changed: 0,
+          events_added: 0,
+          events_updated: 0,
+          changes_detected: 0,
+          warnings: [err.message],
+        });
+      }
+    }
+    return {
+      courses_checked: results.length,
+      total_sources_checked: results.reduce((s, r) => s + r.sources_checked, 0),
+      total_sources_unchanged: results.reduce((s, r) => s + r.sources_unchanged, 0),
+      total_sources_changed: results.reduce((s, r) => s + r.sources_changed, 0),
+      total_events_added: results.reduce((s, r) => s + r.events_added, 0),
+      total_events_updated: results.reduce((s, r) => s + r.events_updated, 0),
+      total_changes_detected: results.reduce((s, r) => s + r.changes_detected, 0),
+      results,
+    };
+  }
+
+  // Pass-through endpoints (/api/status, /api/llm/test, /api/prompt/*, /api/stateless/*)
+  return rawFetchJson(url, options);
+}
+
+async function apiJson(url, options = {}) {
+  if (state.storageMode === "browser") {
+    return handleBrowserModeApi(url, options);
+  }
+  return rawFetchJson(url, options);
+}
+
 async function refreshAll() {
-  const [status, courses, allEvents, changes] = await Promise.all([
-    apiJson("/api/status"),
-    apiJson("/api/courses"),
-    apiJson("/api/events?include_dismissed=true"),
-    apiJson("/api/changes?limit=50"),
-  ]);
+  const serverStatus = await rawFetchJson("/api/status");
+  state.storageMode = serverStatus.storage_mode || "sqlite";
+  state.serverStatus = serverStatus;
+
+  let status;
+  let courses;
+  let allEvents;
+  let changes;
+  if (state.storageMode === "browser") {
+    status = window.LocalStore.getStats(serverStatus);
+    courses = window.LocalStore.listCourses();
+    allEvents = window.LocalStore.listEvents({ includeDismissed: true });
+    changes = window.LocalStore.listChanges(50);
+  } else {
+    [courses, allEvents, changes] = await Promise.all([
+      rawFetchJson("/api/courses"),
+      rawFetchJson("/api/events?include_dismissed=true"),
+      rawFetchJson("/api/changes?limit=50"),
+    ]);
+    status = serverStatus;
+  }
 
   const previousCourseIds = new Set(state.courses.map((c) => c.id));
   state.status = status;
@@ -434,12 +630,22 @@ function renderSidebar() {
   });
 
   listEl.querySelectorAll("[data-export-course]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
+    btn.addEventListener("click", async (e) => {
       e.stopPropagation();
       const id = Number(btn.dataset.exportCourse);
       const course = state.courses.find((c) => c.id === id);
-      triggerDownload(`/api/export/ics?course_ids=${id}`);
-      if (course) showToast(`Exported ${course.code} (.ics)`, "success");
+      const courseEvents = state.events.filter((ev) => ev.course_id === id);
+      try {
+        await exportIcsEvents({
+          events: courseEvents,
+          calendarName: course ? `${course.code} — ${course.name}` : "Course",
+          filename: course ? `${course.code}.ics` : "course.ics",
+          sqliteUrl: `/api/export/ics?course_ids=${id}`,
+        });
+        if (course) showToast(`Exported ${course.code} (.ics)`, "success");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
     });
   });
 
@@ -1126,6 +1332,7 @@ function openSettingsModal() {
     document.getElementById("byokApiKey").value = "";
   }
   document.getElementById("byokFeedback").classList.add("hidden");
+  document.getElementById("byokForm").classList.remove("hidden");
   document.getElementById("settingsBackdrop").classList.remove("hidden");
   document.getElementById("settingsModal").classList.remove("hidden");
 }
@@ -1148,10 +1355,10 @@ function readByokFormConfig() {
 }
 
 function setModalTab(tabName) {
-  document.querySelectorAll(".modal-tab").forEach((btn) => {
+  document.querySelectorAll("#addModal .modal-tab").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabName);
   });
-  document.querySelectorAll(".tab-panel").forEach((panel) => {
+  document.querySelectorAll("#addModal .tab-panel").forEach((panel) => {
     panel.classList.toggle("hidden", panel.dataset.panel !== tabName);
   });
 }
@@ -1293,6 +1500,20 @@ function wireEvents() {
   document.getElementById("llmStatusPill").addEventListener("click", openSettingsModal);
   document.getElementById("closeSettingsBtn").addEventListener("click", closeSettingsModal);
   document.getElementById("settingsBackdrop").addEventListener("click", closeSettingsModal);
+  document.getElementById("settingsOpenPromptBtn").addEventListener("click", () => {
+    closeSettingsModal();
+    openModal("prompt");
+    const sel = document.getElementById("promptSourceType");
+    sel.value = "url";
+    sel.dispatchEvent(new Event("change"));
+  });
+  document.getElementById("settingsOpenPdfBtn").addEventListener("click", () => {
+    closeSettingsModal();
+    openModal("prompt");
+    const sel = document.getElementById("promptSourceType");
+    sel.value = "pdf";
+    sel.dispatchEvent(new Event("change"));
+  });
   document.getElementById("byokPreset").addEventListener("change", (e) => {
     applyByokPresetToForm(e.target.value);
   });
@@ -1502,7 +1723,7 @@ function wireEvents() {
   });
 
   // Export consolidated .ics (respects active filters)
-  document.getElementById("exportIcsBtn").addEventListener("click", () => {
+  document.getElementById("exportIcsBtn").addEventListener("click", async () => {
     if (state.courses.length === 0) {
       showToast("Add courses or load the demo term before exporting.", "error");
       return;
@@ -1512,8 +1733,17 @@ function wireEvents() {
       showToast("No visible events match your current filters.", "error");
       return;
     }
-    triggerDownload(buildFilteredExportUrl());
-    showToast(`Exported ${visible.length} event(s) to .ics`, "success");
+    try {
+      await exportIcsEvents({
+        events: visible,
+        calendarName: "Schedule Max",
+        filename: "schedule-max.ics",
+        sqliteUrl: buildFilteredExportUrl(),
+      });
+      showToast(`Exported ${visible.length} event(s) to .ics`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
   });
 
   // Drawer
@@ -1588,10 +1818,20 @@ function wireEvents() {
     }
   });
 
-  document.getElementById("downloadEventIcsBtn").addEventListener("click", () => {
+  document.getElementById("downloadEventIcsBtn").addEventListener("click", async () => {
     if (!state.selectedEvent) return;
-    triggerDownload(`/api/events/${state.selectedEvent.id}/ics`);
-    showToast(`Exported "${state.selectedEvent.title}" (.ics)`, "success");
+    const ev = state.selectedEvent;
+    try {
+      await exportIcsEvents({
+        events: [ev],
+        calendarName: `${ev.course_code} — ${ev.title}`,
+        filename: `${ev.course_code}-${ev.title}.ics`,
+        sqliteUrl: `/api/events/${ev.id}/ics`,
+      });
+      showToast(`Exported "${ev.title}" (.ics)`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
   });
   document.getElementById("deleteEventBtn").addEventListener("click", async () => {
     if (!state.selectedEvent) return;

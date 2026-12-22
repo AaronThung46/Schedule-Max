@@ -32,3 +32,16 @@ Consolidate exams, homework, quizzes, and projects from different professor webs
 ```powershell
 uv run pytest
 ```
+
+## Public Deployment (Stateless Browser Mode)
+The included `Dockerfile` and `render.yaml` run Schedule Max with `STORAGE_MODE=browser`:
+- Every visitor's courses, events, and BYOK API key stay privately in **their own browser's `localStorage`** (zero shared database, zero login, zero data loss on redeploy).
+- A per-IP sliding-window rate limiter (`RATE_LIMIT_PER_MINUTE=20`) protects scraping endpoints.
+- **Leave `GEMINI_API_KEY` / `OPENAI_API_KEY` unset** on your host so visitors bring their own key in **Settings** or use the zero-key **AI Prompt** tab.
+
+### Deploy on Render
+1. Push this repo to GitHub.
+2. Go to [render.com](https://render.com) → **New → Blueprint** and select your repo (it automatically picks up `render.yaml` + `Dockerfile`).
+3. Click **Apply** and share the generated HTTPS URL!
+
+*(The same `Dockerfile` also deploys cleanly on Railway, Fly.io, or Google Cloud Run.)*

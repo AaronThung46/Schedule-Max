@@ -871,3 +871,89 @@ def test_api_batch_ingest_requires_key_and_handles_partial_failure(
 
     codes = {c["code"] for c in client.get("/api/courses").json()}
     assert codes == {"CSE 120", "MATH 240"}
+
+
+def test_stateless_browser_mode_and_rate_limiter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.main as main_mod
+
+    settings = Settings(
+        storage_mode="browser",
+        database_path=str(tmp_path / "stateless.db"),
+        rate_limit_per_minute=2,
+        gemini_api_key="",
+        openai_api_key="",
+    )
+    db = Database(tmp_path / "stateless.db")
+    app = create_app(settings=settings, db=db)
+    client = TestClient(app)
+
+    assert client.get("/api/health").json()["ok"] is True
+    assert client.get("/api/status").json()["storage_mode"] == "browser"
+
+    # Demo payload returned without writing to SQLite
+    demo = client.get("/api/stateless/demo").json()
+    assert len(demo["courses"]) == 4
+    assert db.list_courses() == []
+
+    # Stateless JSON ingest parses cleanly without DB write
+    json_resp = client.post(
+        "/api/stateless/ingest/json",
+        json={
+            "source_urls": ["https://example.edu/cs101"],
+            "raw_json": '{"course_code_hint":"CS 101","events":[{"title":"Midterm","event_type":"exam","due_date":"2026-11-01","confidence":"high"}]}',
+        },
+    )
+    assert json_resp.status_code == 200
+    assert json_resp.json()["course_code_hint"] == "CS 101"
+    assert len(json_resp.json()["events"]) == 1
+    assert db.list_courses() == []
+
+    # Stateless ICS export returns valid calendar
+    ics_resp = client.post(
+        "/api/stateless/export/ics",
+        json={
+            "calendar_name": "Browser Cal",
+            "filename": "browser-cal.ics",
+            "events": [
+                {
+                    "course_code": "CS 101",
+                    "course_name": "Intro CS",
+                    "title": "Midterm",
+                    "event_type": "exam",
+                    "due_date": "2026-11-01",
+                }
+            ],
+        },
+    )
+    assert ics_resp.status_code == 200
+    assert "BEGIN:VCALENDAR" in ics_resp.text
+    assert "browser-cal.ics" in ics_resp.headers["content-disposition"]
+
+    # Stateless re-check skips unchanged hash & rate-limits after 2 calls/min
+    async def fake_crawl(**_kwargs):
+        return CrawlResult(
+            documents=[
+                FetchedDocument(
+                    source_type="url",
+                    url="https://example.edu/cs101",
+                    filename=None,
+                    title="CS 101",
+                    content="unchanged",
+                    content_hash="same-hash",
+                )
+            ],
+            pages_fetched=1,
+        )
+
+    monkeypatch.setattr(main_mod, "crawl_course_urls", fake_crawl)
+    req_body = {"sources": [{"url": "https://example.edu/cs101", "content_hash": "same-hash"}]}
+    r1 = client.post("/api/stateless/recheck", json=req_body)
+    r2 = client.post("/api/stateless/recheck", json=req_body)
+    r3 = client.post("/api/stateless/recheck", json=req_body)
+    assert r1.status_code == 200
+    assert r1.json()["sources_unchanged"] == 1
+    assert r2.status_code == 200
+    assert r3.status_code == 429
+    assert "Retry-After" in r3.headers

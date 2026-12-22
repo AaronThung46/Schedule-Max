@@ -335,7 +335,86 @@ class LlmTestResponse(BaseModel):
     message: str
 
 
+class StatelessSourceItem(BaseModel):
+    source_type: Literal["url", "pdf", "manual"]
+    url: str | None = None
+    filename: str | None = None
+    content_hash: str | None = None
+    last_status: str = "ok"
+
+
+class StatelessIngestResponse(BaseModel):
+    course_code_hint: str | None = None
+    course_name_hint: str | None = None
+    professor_hint: str | None = None
+    sources: list[StatelessSourceItem] = Field(default_factory=list)
+    events: list[ExtractedEvent] = Field(default_factory=list)
+    pages_fetched: int = 0
+    pdfs_parsed: int = 0
+    discovered_urls: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    llm_provider_used: str | None = None
+
+
+class StatelessBatchItemResult(BaseModel):
+    url: str
+    ok: bool
+    result: StatelessIngestResponse | None = None
+    error: str | None = None
+
+
+class StatelessBatchResponse(BaseModel):
+    succeeded: int
+    failed: int
+    results: list[StatelessBatchItemResult] = Field(default_factory=list)
+
+
+class StatelessRecheckSource(BaseModel):
+    url: str
+    content_hash: str | None = None
+
+
+class StatelessRecheckRequest(BaseModel):
+    course_code: str | None = None
+    course_name: str | None = None
+    sources: list[StatelessRecheckSource] = Field(..., min_length=1, max_length=12)
+    force: bool = False
+
+
+class StatelessRecheckResponse(BaseModel):
+    sources_checked: int
+    sources_unchanged: int
+    sources_changed: int
+    updated_sources: list[StatelessSourceItem] = Field(default_factory=list)
+    events: list[ExtractedEvent] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class StatelessExportEvent(BaseModel):
+    id: int = 0
+    fingerprint: str | None = None
+    course_code: str
+    course_name: str
+    professor: str = ""
+    title: str
+    event_type: EventType = "other"
+    due_date: str
+    due_time: str | None = None
+    end_date: str | None = None
+    location: str | None = None
+    weight: str | None = None
+    description: str | None = None
+    source_url: str | None = None
+
+
+class StatelessIcsExportRequest(BaseModel):
+    calendar_name: str = "Schedule Max"
+    filename: str = "schedule-max.ics"
+    events: list[StatelessExportEvent] = Field(default_factory=list)
+
+
 class StatusResponse(BaseModel):
+    storage_mode: Literal["sqlite", "browser"] = "sqlite"
     llm_configured: bool
     llm_provider: str | None = None
     llm_model: str | None = None

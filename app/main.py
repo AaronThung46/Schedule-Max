@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from app.change_detector import reconcile_course_events
 from app.config import Settings, get_settings
 from app.database import Database
-from app.demo_data import seed_demo_term
+from app.demo_data import build_demo_term_payload, seed_demo_term
 from app.extractor import (
     LLMExtractor,
     LLMOverride,
@@ -25,6 +25,7 @@ from app.extractor import (
     build_standalone_prompt,
 )
 from app.ics_export import events_to_ics, safe_ics_filename
+from app.rate_limit import SlidingWindowRateLimiter
 from app.schemas import (
     BatchUrlIngestRequest,
     BatchUrlIngestResponse,
@@ -43,6 +44,13 @@ from app.schemas import (
     PromptBuildRequest,
     PromptBuildResponse,
     RecheckAllResponse,
+    StatelessBatchItemResult,
+    StatelessBatchResponse,
+    StatelessIcsExportRequest,
+    StatelessIngestResponse,
+    StatelessRecheckRequest,
+    StatelessRecheckResponse,
+    StatelessSourceItem,
     StatusResponse,
     UrlIngestRequest,
 )
@@ -92,8 +100,13 @@ def _extract_llm_override(request: Request) -> LLMOverride | None:
 
 def create_app(settings: Settings | None = None, db: Database | None = None) -> FastAPI:
     app_settings = settings or get_settings()
-    app_db = db or Database(app_settings.resolved_db_path())
+    is_browser_mode = app_settings.storage_mode == "browser"
+    app_db = db if db is not None else Database(app_settings.resolved_db_path())
     extractor = LLMExtractor(app_settings)
+    rate_limiter = SlidingWindowRateLimiter(
+        max_requests=app_settings.rate_limit_per_minute,
+        window_seconds=60.0,
+    )
 
     async def run_course_recheck(
         course_id: int,
@@ -229,7 +242,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         bg_task: asyncio.Task | None = None
-        if app_settings.auto_recheck_hours and app_settings.auto_recheck_hours > 0:
+        if not is_browser_mode and app_settings.auto_recheck_hours and app_settings.auto_recheck_hours > 0:
             interval = max(60.0, app_settings.auto_recheck_hours * 3600.0)
             bg_task = asyncio.create_task(_recheck_loop(interval))
             logger.info("Scheduled auto re-check every %.2f hour(s).", app_settings.auto_recheck_hours)
@@ -251,6 +264,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
     app.state.settings = app_settings
     app.state.db = app_db
     app.state.extractor = extractor
+    app.state.rate_limiter = rate_limiter
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -262,15 +276,30 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             raise HTTPException(status_code=404, detail="Frontend assets not found.")
         return FileResponse(index_path)
 
+    @app.get("/api/health", include_in_schema=False)
+    async def health_check() -> dict:
+        return {"ok": True, "storage_mode": app_settings.storage_mode}
+
     @app.get("/api/status", response_model=StatusResponse)
     async def get_status() -> StatusResponse:
-        stats = app_db.get_stats()
+        if is_browser_mode:
+            stats = {
+                "total_courses": 0,
+                "total_events": 0,
+                "upcoming_exams": 0,
+                "due_this_week": 0,
+                "needs_review_count": 0,
+                "recent_changes_count": 0,
+            }
+        else:
+            stats = app_db.get_stats()
         provider = extractor.provider
         return StatusResponse(
+            storage_mode=app_settings.storage_mode,
             llm_configured=provider is not None,
             llm_provider=provider,
             llm_model=extractor.model_name,
-            auto_recheck_hours=app_settings.auto_recheck_hours,
+            auto_recheck_hours=0.0 if is_browser_mode else app_settings.auto_recheck_hours,
             **stats,
         )
 
@@ -558,6 +587,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
 
     @app.post("/api/ingest/urls", response_model=IngestResponse)
     async def ingest_urls(request: Request, payload: UrlIngestRequest) -> IngestResponse:
+        rate_limiter.check(request)
         active_extractor = extractor.with_override(_extract_llm_override(request))
         return await _ingest_urls_for_course(payload, active_extractor)
 
@@ -566,6 +596,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         request: Request,
         payload: BatchUrlIngestRequest,
     ) -> BatchUrlIngestResponse:
+        rate_limiter.check(request)
         active_extractor = extractor.with_override(_extract_llm_override(request))
         if not active_extractor.provider:
             raise HTTPException(
@@ -648,6 +679,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         color: str | None = Form(default=None),
         term: str = Form(default="Current Term"),
     ) -> IngestResponse:
+        rate_limiter.check(request)
         active_extractor = extractor.with_override(_extract_llm_override(request))
         filename = file.filename or "syllabus.pdf"
         if not filename.lower().endswith(".pdf"):
@@ -737,6 +769,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
 
     @app.post("/api/llm/test", response_model=LlmTestResponse)
     async def test_llm_key(request: Request) -> LlmTestResponse:
+        rate_limiter.check(request)
         active_extractor = extractor.with_override(_extract_llm_override(request))
         try:
             provider, model = await active_extractor.test_connection()
@@ -750,7 +783,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         )
 
     @app.post("/api/prompt/build", response_model=PromptBuildResponse)
-    async def build_prompt_from_urls(payload: PromptBuildRequest) -> PromptBuildResponse:
+    async def build_prompt_from_urls(request: Request, payload: PromptBuildRequest) -> PromptBuildResponse:
+        rate_limiter.check(request)
         crawl = await crawl_course_urls(
             seed_urls=payload.urls,
             follow_links=payload.follow_links,
@@ -779,10 +813,12 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
 
     @app.post("/api/prompt/build-pdf", response_model=PromptBuildResponse)
     async def build_prompt_from_pdf(
+        request: Request,
         file: UploadFile = File(...),
         course_code: str | None = Form(default=None),
         course_name: str | None = Form(default=None),
     ) -> PromptBuildResponse:
+        rate_limiter.check(request)
         filename = file.filename or "syllabus.pdf"
         if not filename.lower().endswith(".pdf"):
             raise HTTPException(status_code=400, detail="Only PDF files are supported.")
@@ -901,6 +937,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         course_id: int,
         force: bool = Query(default=False, description="Force AI re-extraction even if content hash is unchanged"),
     ) -> CourseRecheckResult:
+        rate_limiter.check(request)
         return await run_course_recheck(
             course_id, force=force, llm_override=_extract_llm_override(request)
         )
@@ -910,6 +947,7 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         request: Request,
         force: bool = Query(default=False),
     ) -> RecheckAllResponse:
+        rate_limiter.check(request)
         llm_override = _extract_llm_override(request)
         courses = app_db.list_courses()
         results: list[CourseRecheckResult] = []
@@ -961,6 +999,296 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         if not app_db.delete_event_change(change_id):
             raise HTTPException(status_code=404, detail="Change record not found.")
         return {"deleted": True, "change_id": change_id}
+
+    # ------------------------------------------------------------------
+    # Stateless endpoints (used in STORAGE_MODE=browser; zero DB writes)
+    # ------------------------------------------------------------------
+
+    async def _stateless_extract_urls(
+        urls: list[str],
+        follow_links: bool,
+        max_linked_pages: int,
+        active_extractor: LLMExtractor,
+        course_code: str | None = None,
+        course_name: str | None = None,
+    ) -> StatelessIngestResponse:
+        crawl = await crawl_course_urls(
+            seed_urls=urls,
+            follow_links=follow_links,
+            max_linked_pages=max_linked_pages,
+            settings=app_settings,
+        )
+        warnings = list(crawl.warnings)
+        try:
+            batch, provider_used, ext_warnings = await active_extractor.extract(
+                documents=crawl.documents,
+                course_code=course_code,
+                course_name=course_name,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        warnings.extend(ext_warnings)
+
+        sources = [
+            StatelessSourceItem(
+                source_type=doc.source_type,  # type: ignore[arg-type]
+                url=doc.url,
+                filename=doc.filename,
+                content_hash=doc.content_hash,
+                last_status="ok" if provider_used else "no_llm_key",
+            )
+            for doc in crawl.documents
+        ]
+        return StatelessIngestResponse(
+            course_code_hint=batch.course_code_hint,
+            course_name_hint=batch.course_name_hint,
+            professor_hint=batch.professor_hint,
+            sources=sources,
+            events=batch.events,
+            pages_fetched=crawl.pages_fetched,
+            pdfs_parsed=crawl.pdfs_parsed,
+            discovered_urls=crawl.discovered_urls,
+            warnings=warnings,
+            llm_provider_used=provider_used,
+        )
+
+    @app.get("/api/stateless/demo")
+    async def stateless_demo() -> dict:
+        return build_demo_term_payload()
+
+    @app.post("/api/stateless/ingest/urls", response_model=StatelessIngestResponse)
+    async def stateless_ingest_urls(
+        request: Request,
+        payload: UrlIngestRequest,
+    ) -> StatelessIngestResponse:
+        rate_limiter.check(request)
+        active_extractor = extractor.with_override(_extract_llm_override(request))
+        return await _stateless_extract_urls(
+            urls=payload.urls,
+            follow_links=payload.follow_links,
+            max_linked_pages=payload.max_linked_pages,
+            active_extractor=active_extractor,
+            course_code=payload.course_code,
+            course_name=payload.course_name,
+        )
+
+    @app.post("/api/stateless/ingest/batch", response_model=StatelessBatchResponse)
+    async def stateless_ingest_batch(
+        request: Request,
+        payload: BatchUrlIngestRequest,
+    ) -> StatelessBatchResponse:
+        rate_limiter.check(request)
+        active_extractor = extractor.with_override(_extract_llm_override(request))
+        if not active_extractor.provider:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Group import requires an AI API key. Add your own key in Settings "
+                    "(top right) or use the AI Prompt tab for zero-key imports."
+                ),
+            )
+
+        seen: set[str] = set()
+        clean_urls: list[str] = []
+        for raw in payload.urls:
+            u = raw.strip()
+            if u and u not in seen:
+                seen.add(u)
+                clean_urls.append(u)
+        if not clean_urls:
+            raise HTTPException(status_code=400, detail="Please enter at least one valid URL.")
+
+        results: list[StatelessBatchItemResult] = []
+        succeeded = 0
+        failed = 0
+        for url in clean_urls:
+            try:
+                res = await _stateless_extract_urls(
+                    urls=[url],
+                    follow_links=payload.follow_links,
+                    max_linked_pages=payload.max_linked_pages,
+                    active_extractor=active_extractor,
+                )
+                results.append(StatelessBatchItemResult(url=url, ok=True, result=res))
+                succeeded += 1
+            except HTTPException as exc:
+                results.append(StatelessBatchItemResult(url=url, ok=False, error=str(exc.detail)))
+                failed += 1
+            except Exception as exc:
+                results.append(StatelessBatchItemResult(url=url, ok=False, error=str(exc)))
+                failed += 1
+
+        return StatelessBatchResponse(succeeded=succeeded, failed=failed, results=results)
+
+    @app.post("/api/stateless/ingest/pdf", response_model=StatelessIngestResponse)
+    async def stateless_ingest_pdf(
+        request: Request,
+        file: UploadFile = File(...),
+        course_code: str | None = Form(default=None),
+        course_name: str | None = Form(default=None),
+    ) -> StatelessIngestResponse:
+        rate_limiter.check(request)
+        active_extractor = extractor.with_override(_extract_llm_override(request))
+        filename = file.filename or "syllabus.pdf"
+        if not filename.lower().endswith(".pdf"):
+            raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+        raw_bytes = await file.read()
+        if len(raw_bytes) > app_settings.scraper_max_upload_bytes:
+            raise HTTPException(status_code=413, detail="PDF exceeds 10 MB upload limit.")
+        try:
+            text = extract_pdf_text(raw_bytes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        doc = FetchedDocument(
+            source_type="pdf",
+            url=None,
+            filename=filename,
+            title=filename,
+            content=text,
+            content_hash=sha256_text(text),
+            is_pdf=True,
+        )
+        try:
+            batch, provider_used, warnings = await active_extractor.extract(
+                documents=[doc],
+                course_code=course_code,
+                course_name=course_name,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        return StatelessIngestResponse(
+            course_code_hint=batch.course_code_hint,
+            course_name_hint=batch.course_name_hint,
+            professor_hint=batch.professor_hint,
+            sources=[
+                StatelessSourceItem(
+                    source_type="pdf",
+                    filename=filename,
+                    content_hash=doc.content_hash,
+                    last_status="ok" if provider_used else "no_llm_key",
+                )
+            ],
+            events=batch.events,
+            pages_fetched=0,
+            pdfs_parsed=1,
+            warnings=warnings,
+            llm_provider_used=provider_used,
+        )
+
+    @app.post("/api/stateless/ingest/json", response_model=StatelessIngestResponse)
+    async def stateless_ingest_json(payload: JsonIngestRequest) -> StatelessIngestResponse:
+        default_url = payload.source_urls[0] if payload.source_urls else None
+        try:
+            batch, warnings = _parse_batch_safely(payload.raw_json, default_url=default_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        sources = [
+            StatelessSourceItem(source_type="url", url=u, last_status="prompt_import")
+            for u in payload.source_urls
+        ]
+        return StatelessIngestResponse(
+            course_code_hint=batch.course_code_hint,
+            course_name_hint=batch.course_name_hint,
+            professor_hint=batch.professor_hint,
+            sources=sources,
+            events=batch.events,
+            warnings=warnings,
+            llm_provider_used="manual_json",
+        )
+
+    @app.post("/api/stateless/recheck", response_model=StatelessRecheckResponse)
+    async def stateless_recheck(
+        request: Request,
+        payload: StatelessRecheckRequest,
+    ) -> StatelessRecheckResponse:
+        rate_limiter.check(request)
+        active_extractor = extractor.with_override(_extract_llm_override(request))
+        prev_hash_by_url = {s.url: s.content_hash for s in payload.sources}
+        urls = [s.url for s in payload.sources if s.url.strip()]
+        if not urls:
+            return StatelessRecheckResponse(
+                sources_checked=0,
+                sources_unchanged=0,
+                sources_changed=0,
+                warnings=["No valid URL sources provided."],
+            )
+
+        crawl = await crawl_course_urls(
+            seed_urls=urls,
+            follow_links=False,
+            max_linked_pages=0,
+            settings=app_settings,
+        )
+        warnings = list(crawl.warnings)
+        docs_to_extract: list[FetchedDocument] = []
+        updated_sources: list[StatelessSourceItem] = []
+        unchanged = 0
+        changed = 0
+
+        for doc in crawl.documents:
+            prev_hash = prev_hash_by_url.get(doc.url or "")
+            if not payload.force and prev_hash and prev_hash == doc.content_hash:
+                unchanged += 1
+                updated_sources.append(
+                    StatelessSourceItem(
+                        source_type=doc.source_type,  # type: ignore[arg-type]
+                        url=doc.url,
+                        filename=doc.filename,
+                        content_hash=doc.content_hash,
+                        last_status="unchanged",
+                    )
+                )
+            else:
+                changed += 1
+                docs_to_extract.append(doc)
+
+        extracted_events = []
+        if docs_to_extract:
+            try:
+                batch, provider_used, ext_warnings = await active_extractor.extract(
+                    documents=docs_to_extract,
+                    course_code=payload.course_code,
+                    course_name=payload.course_name,
+                )
+            except (RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            warnings.extend(ext_warnings)
+            extracted_events = batch.events
+            for doc in docs_to_extract:
+                updated_sources.append(
+                    StatelessSourceItem(
+                        source_type=doc.source_type,  # type: ignore[arg-type]
+                        url=doc.url,
+                        filename=doc.filename,
+                        content_hash=doc.content_hash,
+                        last_status="updated" if provider_used else "no_llm_key",
+                    )
+                )
+
+        return StatelessRecheckResponse(
+            sources_checked=len(urls),
+            sources_unchanged=unchanged,
+            sources_changed=changed,
+            updated_sources=updated_sources,
+            events=extracted_events,
+            warnings=warnings,
+        )
+
+    @app.post("/api/stateless/export/ics")
+    async def stateless_export_ics(payload: StatelessIcsExportRequest) -> Response:
+        ics_body = events_to_ics(
+            [ev.model_dump() for ev in payload.events],
+            calendar_name=payload.calendar_name,
+        )
+        filename = safe_ics_filename(payload.filename)
+        return Response(
+            content=ics_body,
+            media_type="text/calendar; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     # ------------------------------------------------------------------
     # Demo & utility routes

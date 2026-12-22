@@ -33,8 +33,12 @@ class Settings(BaseSettings):
         "ScheduleMax/0.1 (+course-schedule-consolidator; respectful-fetch)"
     )
 
-    # Storage
+    # Storage mode: "sqlite" (local single-user DB) or "browser" (stateless server; browser localStorage)
+    storage_mode: Literal["sqlite", "browser"] = "sqlite"
     database_path: str = "data/schedule_max.db"
+
+    # Rate limit for scrape/LLM endpoints (requests per minute per IP; 0 = unlimited)
+    rate_limit_per_minute: int = 20
 
     # Optional automatic background re-check interval in hours (0 = disabled)
     auto_recheck_hours: float = 0.0

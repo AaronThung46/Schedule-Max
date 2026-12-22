@@ -653,7 +653,15 @@
       <button id="closeSettingsBtn" class="icon-btn" aria-label="Close settings">✕</button>
     </div>
     <div class="modal-body">
-      <form id="byokForm" class="tab-panel">
+      <form id="byokForm" class="stack-form">
+        <div class="privacy-note">
+          <strong>An API key isn’t required!</strong> Without one, you can still add classes using the
+          <button type="button" class="link-btn" id="settingsOpenPromptBtn"><strong>AI Prompt</strong></button>
+          tab (copy &amp; paste with ChatGPT, Gemini, or Claude) or by uploading a syllabus
+          <button type="button" class="link-btn" id="settingsOpenPdfBtn"><strong>PDF</strong></button>
+          inside the <strong>AI Prompt</strong> tab—or add events manually.
+        </div>
+
         <div class="privacy-note">
           Your API key is saved <strong>only in this browser’s <code>localStorage</code></strong>. It is sent per
           scrape request via HTTP headers and is never stored or logged on the server.
@@ -708,6 +716,7 @@
   <!-- Toast Stack -->
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
+  <script src="/static/local_store.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
