@@ -532,6 +532,57 @@
     };
   }
 
+  function applyIcsImport(term, preview) {
+    const store = load();
+    const byCode = new Map(store.courses.map((c) => [c.code.trim().toUpperCase(), c]));
+    let coursesCreated = 0;
+    let coursesUpdated = 0;
+    let eventsAdded = 0;
+    let eventsSkipped = 0;
+    const touched = [];
+
+    for (const group of preview.courses || []) {
+      const key = String(group.course_code || "CANVAS").trim().toUpperCase();
+      let course = byCode.get(key);
+      if (!course) {
+        course = createCourse(store, {
+          code: group.course_code,
+          name: group.course_name,
+          professor: "",
+          term: term || "Current Term",
+        });
+        byCode.set(key, course);
+        coursesCreated++;
+      } else {
+        coursesUpdated++;
+      }
+
+      const src = recordSource(store, course.id, {
+        source_type: preview.source_url ? "url" : "manual",
+        url: preview.source_url || null,
+        filename: preview.filename || null,
+        content_hash: preview.content_hash || null,
+        last_status: "ics_import",
+      });
+      const items = (group.events || []).map((ev) => ({ ...ev, review_status: "approved" }));
+      const { added, skipped } = insertEvents(store, course.id, items, src.id);
+      eventsAdded += added;
+      eventsSkipped += skipped;
+      touched.push(enrichCourse(store, course));
+    }
+
+    save(store);
+    return {
+      courses_created: coursesCreated,
+      courses_updated: coursesUpdated,
+      events_added: eventsAdded,
+      events_skipped_duplicate: eventsSkipped,
+      skipped_routine: preview.skipped_events || 0,
+      courses: touched,
+      warnings: preview.warnings || [],
+    };
+  }
+
   window.LocalStore = {
     getStats,
     listCourses,
@@ -545,6 +596,7 @@
     deleteChange,
     resetAll,
     applyStatelessIngest,
+    applyIcsImport,
     applyDemoPayload,
     getRecheckableSources,
     applyRecheckResult,

@@ -413,6 +413,39 @@ class StatelessIcsExportRequest(BaseModel):
     events: list[StatelessExportEvent] = Field(default_factory=list)
 
 
+class IcsUrlImportRequest(BaseModel):
+    url: str = Field(..., min_length=4, max_length=1000)
+    term: str = Field(default="Current Term", max_length=64)
+    tz_offset_minutes: int | None = Field(default=None, ge=-840, le=840)
+    skip_lectures: bool = False
+
+
+class ImportedCourseGroup(BaseModel):
+    course_code: str
+    course_name: str
+    events: list[ExtractedEvent] = Field(default_factory=list)
+
+
+class IcsImportPreviewResponse(BaseModel):
+    source_url: str | None = None
+    filename: str | None = None
+    content_hash: str
+    total_events: int
+    skipped_events: int
+    courses: list[ImportedCourseGroup] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class IcsImportResponse(BaseModel):
+    courses_created: int
+    courses_updated: int
+    events_added: int
+    events_skipped_duplicate: int
+    skipped_routine: int = 0
+    courses: list[CourseOut] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
 class StatusResponse(BaseModel):
     storage_mode: Literal["sqlite", "browser"] = "sqlite"
     llm_configured: bool
