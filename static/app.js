@@ -344,6 +344,17 @@ async function handleBrowserModeApi(url, options = {}) {
     const res = await rawFetchJson("/api/stateless/ingest/json", options);
     return store.applyStatelessIngest(body, res);
   }
+  if (path === "/api/ingest/ics-url" && method === "POST") {
+    const body = parseJsonBody();
+    const preview = await rawFetchJson("/api/stateless/ingest/ics-url", options);
+    return store.applyIcsImport(body.term, preview);
+  }
+  if (path === "/api/ingest/ics-file" && method === "POST") {
+    const fd = options.body;
+    const term = fd.get("term") || "Current Term";
+    const preview = await rawFetchJson("/api/stateless/ingest/ics-file", options);
+    return store.applyIcsImport(term, preview);
+  }
 
   // Stateless re-check -> reconciled locally in browser
   const recheckMatch = path.match(/^\/api\/courses\/(\d+)\/recheck$/);
@@ -1375,7 +1386,7 @@ function showFormFeedback(id, message, kind = "info") {
 }
 
 function clearFormFeedback() {
-  ["batchFormFeedback", "urlFormFeedback", "pdfFormFeedback", "manualFormFeedback", "promptFormFeedback"].forEach((id) => {
+  ["batchFormFeedback", "icsFormFeedback", "urlFormFeedback", "pdfFormFeedback", "manualFormFeedback", "promptFormFeedback"].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.classList.add("hidden");
   });
@@ -1953,6 +1964,71 @@ function wireEvents() {
     } finally {
       submitBtn.disabled = false;
       submitBtn.textContent = "Import All Classes";
+    }
+  });
+
+  // Canvas / .ics Import Form
+  document.getElementById("icsSourceMode").addEventListener("change", (e) => {
+    const isFile = e.target.value === "file";
+    document.getElementById("icsUrlRow").classList.toggle("hidden", isFile);
+    document.getElementById("icsFileRow").classList.toggle("hidden", !isFile);
+  });
+
+  document.getElementById("icsIngestForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const mode = document.getElementById("icsSourceMode").value;
+    const term = document.getElementById("icsTermInput").value.trim() || "Current Term";
+    const skipLectures = document.getElementById("icsSkipLecturesCheckbox").checked;
+    const tzOffset = new Date().getTimezoneOffset();
+    const submitBtn = document.getElementById("icsSubmitBtn");
+
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Importing…";
+    showFormFeedback("icsFormFeedback", "Fetching and parsing calendar events…", "info");
+
+    try {
+      let res;
+      if (mode === "file") {
+        const file = document.getElementById("icsFileInput").files[0];
+        if (!file) throw new Error("Please select an .ics file first.");
+        const fd = new FormData();
+        fd.append("file", file);
+        fd.append("term", term);
+        fd.append("tz_offset_minutes", String(tzOffset));
+        fd.append("skip_lectures", String(skipLectures));
+        res = await apiJson("/api/ingest/ics-file", { method: "POST", body: fd });
+      } else {
+        const url = document.getElementById("icsUrlInput").value.trim();
+        if (!url) throw new Error("Please paste a Canvas or .ics calendar feed URL.");
+        res = await apiJson("/api/ingest/ics-url", {
+          method: "POST",
+          body: JSON.stringify({
+            url,
+            term,
+            tz_offset_minutes: tzOffset,
+            skip_lectures: skipLectures,
+          }),
+        });
+      }
+
+      const lines = [
+        `Imported ${res.events_added} event(s) across ${res.courses.length} course(s)` +
+          (res.events_skipped_duplicate ? ` (${res.events_skipped_duplicate} duplicate(s) skipped)` : "") +
+          (res.courses_created ? ` • ${res.courses_created} new course(s)` : "") +
+          ".",
+      ];
+      if (res.warnings?.length) lines.push(...res.warnings.slice(0, 3).map((w) => `Note: ${w}`));
+      const kind = res.events_added > 0 ? "success" : "warning";
+      showFormFeedback("icsFormFeedback", lines.join("\n"), kind);
+      await refreshAll();
+      if (res.events_added > 0) {
+        showToast(`Imported ${res.events_added} Canvas/.ics event(s)`, "success");
+      }
+    } catch (err) {
+      showFormFeedback("icsFormFeedback", err.message, "error");
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Import Calendar";
     }
   });
 

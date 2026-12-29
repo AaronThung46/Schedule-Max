@@ -374,6 +374,7 @@
 
     <div class="modal-tabs" role="tablist">
       <button class="modal-tab active" data-tab="batch" role="tab">Group Import</button>
+      <button class="modal-tab" data-tab="ics" role="tab">Canvas / .ics</button>
       <button class="modal-tab" data-tab="url" role="tab">Single Course</button>
       <button class="modal-tab" data-tab="pdf" role="tab">Upload PDF</button>
       <button class="modal-tab" data-tab="prompt" role="tab">AI Prompt</button>
@@ -422,6 +423,55 @@
         <div class="modal-actions">
           <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
           <button id="batchSubmitBtn" type="submit" class="btn btn-primary">Import All Classes</button>
+        </div>
+      </form>
+
+      <!-- Tab: Canvas Calendar Feed / .ics Import -->
+      <form id="icsIngestForm" class="tab-panel hidden" data-panel="ics">
+        <p class="modal-hint">
+          <strong>Zero AI API key needed!</strong> Paste your Canvas calendar feed URL
+          (<code>https://…ics</code> or <code>webcal://…ics</code>) or upload an <code>.ics</code> file.
+          In Canvas, go to <strong>Calendar → Calendar Feed</strong> and copy the link.
+        </p>
+
+        <div class="form-grid-2">
+          <div class="form-row">
+            <label for="icsSourceMode">Import from</label>
+            <select id="icsSourceMode">
+              <option value="url">Feed URL (Canvas / webcal)</option>
+              <option value="file">Upload .ics file</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="icsTermInput">Term label <span class="muted">(optional)</span></label>
+            <input id="icsTermInput" type="text" placeholder="e.g. Fall 2026" />
+          </div>
+        </div>
+
+        <div id="icsUrlRow" class="form-row">
+          <label for="icsUrlInput">Calendar feed URL</label>
+          <input
+            id="icsUrlInput"
+            type="text"
+            placeholder="https://canvas.university.edu/feeds/calendars/user_xxxxx.ics"
+          />
+        </div>
+
+        <div id="icsFileRow" class="form-row hidden">
+          <label for="icsFileInput">Choose .ics file</label>
+          <input id="icsFileInput" type="file" accept=".ics,text/calendar" />
+        </div>
+
+        <label class="checkbox-row">
+          <input id="icsSkipLecturesCheckbox" type="checkbox" />
+          <span>Skip routine lectures &amp; office hours</span>
+        </label>
+
+        <div id="icsFormFeedback" class="form-feedback hidden"></div>
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
+          <button id="icsSubmitBtn" type="submit" class="btn btn-primary">Import Calendar</button>
         </div>
       </form>
 

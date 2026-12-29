@@ -25,6 +25,7 @@ from app.extractor import (
     build_standalone_prompt,
 )
 from app.ics_export import events_to_ics, safe_ics_filename
+from app.ics_import import ParsedIcsResult, fetch_and_parse_ics_url, parse_ics_content
 from app.rate_limit import SlidingWindowRateLimiter
 from app.schemas import (
     BatchUrlIngestRequest,
@@ -38,6 +39,10 @@ from app.schemas import (
     EventCreate,
     EventOut,
     EventUpdate,
+    IcsImportPreviewResponse,
+    IcsImportResponse,
+    IcsUrlImportRequest,
+    ImportedCourseGroup,
     IngestResponse,
     JsonIngestRequest,
     LlmTestResponse,
@@ -1289,6 +1294,169 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
             media_type="text/calendar; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
+
+    def _store_parsed_ics(
+        parsed: ParsedIcsResult,
+        term: str,
+        source_url: str | None = None,
+        filename: str | None = None,
+    ) -> IcsImportResponse:
+        existing_by_code = {c["code"].strip().upper(): c for c in app_db.list_courses()}
+        courses_created = 0
+        courses_updated = 0
+        events_added = 0
+        events_skipped = 0
+        touched_courses: list[CourseOut] = []
+
+        for group in parsed.courses:
+            key = group.course_code.strip().upper()
+            existing = existing_by_code.get(key)
+            if existing is None:
+                course = app_db.create_course(
+                    code=group.course_code,
+                    name=group.course_name,
+                    professor="",
+                    term=term,
+                )
+                existing_by_code[key] = course
+                courses_created += 1
+            else:
+                course = existing
+                courses_updated += 1
+
+            sid = app_db.record_source(
+                course_id=course["id"],
+                source_type="url" if source_url else "manual",
+                url=source_url,
+                filename=filename,
+                content_hash=parsed.content_hash,
+                last_status="ics_import",
+            )
+            items = [{**ev.model_dump(), "review_status": "approved"} for ev in group.events]
+            added, skipped = app_db.insert_events(course["id"], items, source_id=sid)
+            events_added += added
+            events_skipped += skipped
+            refreshed = app_db.get_course(course["id"])
+            if refreshed:
+                touched_courses.append(CourseOut.model_validate(refreshed))
+
+        return IcsImportResponse(
+            courses_created=courses_created,
+            courses_updated=courses_updated,
+            events_added=events_added,
+            events_skipped_duplicate=events_skipped,
+            skipped_routine=parsed.skipped_events,
+            courses=touched_courses,
+            warnings=parsed.warnings,
+        )
+
+    def _to_ics_preview(
+        parsed: ParsedIcsResult,
+        source_url: str | None = None,
+        filename: str | None = None,
+    ) -> IcsImportPreviewResponse:
+        return IcsImportPreviewResponse(
+            source_url=source_url,
+            filename=filename,
+            content_hash=parsed.content_hash,
+            total_events=parsed.total_events,
+            skipped_events=parsed.skipped_events,
+            courses=[
+                ImportedCourseGroup(
+                    course_code=g.course_code,
+                    course_name=g.course_name,
+                    events=g.events,
+                )
+                for g in parsed.courses
+            ],
+            warnings=parsed.warnings,
+        )
+
+    @app.post("/api/ingest/ics-url", response_model=IcsImportResponse)
+    async def ingest_ics_url(request: Request, payload: IcsUrlImportRequest) -> IcsImportResponse:
+        rate_limiter.check(request)
+        try:
+            final_url, parsed = await fetch_and_parse_ics_url(
+                raw_url=payload.url,
+                settings=app_settings,
+                tz_offset_minutes=payload.tz_offset_minutes,
+                skip_lectures=payload.skip_lectures,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to fetch calendar feed: {exc}") from exc
+        return _store_parsed_ics(parsed, term=payload.term, source_url=final_url)
+
+    @app.post("/api/ingest/ics-file", response_model=IcsImportResponse)
+    async def ingest_ics_file(
+        request: Request,
+        file: UploadFile = File(...),
+        term: str = Form(default="Current Term"),
+        tz_offset_minutes: int | None = Form(default=None),
+        skip_lectures: bool = Form(default=False),
+    ) -> IcsImportResponse:
+        rate_limiter.check(request)
+        filename = file.filename or "calendar.ics"
+        if not filename.lower().endswith(".ics"):
+            raise HTTPException(status_code=400, detail="Only .ics calendar files are supported.")
+        raw_bytes = await file.read()
+        if len(raw_bytes) > app_settings.scraper_max_file_bytes:
+            raise HTTPException(status_code=413, detail="Calendar file exceeds 5 MB limit.")
+        decoded = raw_bytes.decode("utf-8", errors="replace")
+        try:
+            parsed = parse_ics_content(
+                decoded,
+                tz_offset_minutes=tz_offset_minutes,
+                skip_lectures=skip_lectures,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _store_parsed_ics(parsed, term=term, filename=filename)
+
+    @app.post("/api/stateless/ingest/ics-url", response_model=IcsImportPreviewResponse)
+    async def stateless_ingest_ics_url(
+        request: Request,
+        payload: IcsUrlImportRequest,
+    ) -> IcsImportPreviewResponse:
+        rate_limiter.check(request)
+        try:
+            final_url, parsed = await fetch_and_parse_ics_url(
+                raw_url=payload.url,
+                settings=app_settings,
+                tz_offset_minutes=payload.tz_offset_minutes,
+                skip_lectures=payload.skip_lectures,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to fetch calendar feed: {exc}") from exc
+        return _to_ics_preview(parsed, source_url=final_url)
+
+    @app.post("/api/stateless/ingest/ics-file", response_model=IcsImportPreviewResponse)
+    async def stateless_ingest_ics_file(
+        request: Request,
+        file: UploadFile = File(...),
+        tz_offset_minutes: int | None = Form(default=None),
+        skip_lectures: bool = Form(default=False),
+    ) -> IcsImportPreviewResponse:
+        rate_limiter.check(request)
+        filename = file.filename or "calendar.ics"
+        if not filename.lower().endswith(".ics"):
+            raise HTTPException(status_code=400, detail="Only .ics calendar files are supported.")
+        raw_bytes = await file.read()
+        if len(raw_bytes) > app_settings.scraper_max_file_bytes:
+            raise HTTPException(status_code=413, detail="Calendar file exceeds 5 MB limit.")
+        decoded = raw_bytes.decode("utf-8", errors="replace")
+        try:
+            parsed = parse_ics_content(
+                decoded,
+                tz_offset_minutes=tz_offset_minutes,
+                skip_lectures=skip_lectures,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _to_ics_preview(parsed, filename=filename)
 
     # ------------------------------------------------------------------
     # Demo & utility routes

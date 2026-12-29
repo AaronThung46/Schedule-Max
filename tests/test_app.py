@@ -12,6 +12,7 @@ from app.config import Settings
 from app.database import Database
 from app.extractor import LLMExtractor, LLMOverride, _parse_batch_safely
 from app.ics_export import escape_ics_text, events_to_ics, fold_ics_line
+from app.ics_import import normalize_feed_url, parse_ics_content
 from app.main import create_app
 from app.schemas import ExtractedEvent, ExtractionBatch
 from app.scraper import (
@@ -957,3 +958,125 @@ def test_stateless_browser_mode_and_rate_limiter(
     assert r2.status_code == 200
     assert r3.status_code == 429
     assert "Retry-After" in r3.headers
+
+
+SAMPLE_CANVAS_ICS = """BEGIN:VCALENDAR\r
+VERSION:2.0\r
+PRODID:-//Canvas//Calendar//EN\r
+BEGIN:VEVENT\r
+UID:ev1@canvas\r
+DTSTART:20261016T065900Z\r
+SUMMARY:Homework 2: Threads\\, Locks & Semaphores [CSE 120 - Fall 2026]\r
+DESCRIPTION:Submit on Gradescope\\nNo late submissions\r
+LOCATION:Gradescope\r
+END:VEVENT\r
+BEGIN:VEVENT\r
+UID:ev2@canvas\r
+DTSTART;VALUE=DATE:20261028\r
+SUMMARY:Midterm Exam [CSE 120 - Fall 2026]\r
+END:VEVENT\r
+BEGIN:VEVENT\r
+UID:ev3@canvas\r
+DTSTART:20261020T180000Z\r
+SUMMARY:Weekly Office Hours [MATH 240 - Fall 2026]\r
+END:VEVENT\r
+BEGIN:VEVENT\r
+UID:ev4@sync\r
+DTSTART:20261022T230000\r
+SUMMARY:[MATH 240] Quiz 3: Eigenvalues\r
+END:VEVENT\r
+END:VCALENDAR\r
+"""
+
+
+def test_ics_import_parser_handles_canvas_formats_and_tz() -> None:
+    assert (
+        normalize_feed_url("webcal://93.184.216.34/feeds/calendars/user_1.ics")
+        == "https://93.184.216.34/feeds/calendars/user_1.ics"
+    )
+    with pytest.raises(ValueError):
+        normalize_feed_url("webcal://127.0.0.1/private.ics")
+
+    # tz_offset_minutes=420 (PDT, UTC-7) converts 2026-10-16T06:59Z -> 2026-10-15 23:59 local!
+    parsed = parse_ics_content(SAMPLE_CANVAS_ICS, tz_offset_minutes=420, skip_lectures=True)
+    assert parsed.total_events == 3
+    assert parsed.skipped_events == 1
+
+    by_code = {c.course_code: c for c in parsed.courses}
+    assert set(by_code.keys()) == {"CSE 120", "MATH 240"}
+
+    cse_events = {e.title: e for e in by_code["CSE 120"].events}
+    hw2 = cse_events["Homework 2: Threads, Locks & Semaphores"]
+    assert hw2.event_type == "hw"
+    assert hw2.due_date == "2026-10-15"
+    assert hw2.due_time == "23:59"
+    assert hw2.location == "Gradescope"
+    assert hw2.description == "Submit on Gradescope\nNo late submissions"
+
+    midterm = cse_events["Midterm Exam"]
+    assert midterm.event_type == "exam"
+    assert midterm.due_date == "2026-10-28"
+    assert midterm.due_time is None
+
+    quiz = by_code["MATH 240"].events[0]
+    assert quiz.event_type == "quiz"
+    assert quiz.title == "Quiz 3: Eigenvalues"
+    assert quiz.due_date == "2026-10-22"
+    assert quiz.due_time == "23:00"
+
+
+def test_api_ics_file_and_url_import_endpoints(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.main as main_mod
+
+    # SQLite file upload import + dedupe
+    r1 = client.post(
+        "/api/ingest/ics-file",
+        files={"file": ("canvas.ics", SAMPLE_CANVAS_ICS.encode("utf-8"), "text/calendar")},
+        data={"term": "Fall 2026", "tz_offset_minutes": "420", "skip_lectures": "true"},
+    )
+    assert r1.status_code == 200
+    body = r1.json()
+    assert body["courses_created"] == 2
+    assert body["events_added"] == 3
+    assert body["skipped_routine"] == 1
+
+    # Re-uploading same .ics skips duplicates cleanly
+    r2 = client.post(
+        "/api/ingest/ics-file",
+        files={"file": ("canvas.ics", SAMPLE_CANVAS_ICS.encode("utf-8"), "text/calendar")},
+        data={"term": "Fall 2026", "tz_offset_minutes": "420", "skip_lectures": "true"},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["events_added"] == 0
+    assert r2.json()["events_skipped_duplicate"] == 3
+
+    # URL feed import (webcal:// mocked)
+    async def fake_fetch_ics(**_kwargs):
+        return (
+            "https://canvas.example.edu/feeds/calendars/user_1.ics",
+            parse_ics_content(SAMPLE_CANVAS_ICS, tz_offset_minutes=420, skip_lectures=False),
+        )
+
+    monkeypatch.setattr(main_mod, "fetch_and_parse_ics_url", fake_fetch_ics)
+
+    r3 = client.post(
+        "/api/ingest/ics-url",
+        json={
+            "url": "webcal://canvas.example.edu/feeds/calendars/user_1.ics",
+            "tz_offset_minutes": 420,
+            "skip_lectures": False,
+        },
+    )
+    assert r3.status_code == 200
+    assert r3.json()["events_added"] == 1  # only the office hours event was new
+
+    # Stateless preview endpoint works identically without touching SQLite
+    preview = client.post(
+        "/api/stateless/ingest/ics-url",
+        json={"url": "webcal://canvas.example.edu/feeds/calendars/user_1.ics"},
+    )
+    assert preview.status_code == 200
+    assert preview.json()["total_events"] == 4
+    assert len(preview.json()["courses"]) == 2
