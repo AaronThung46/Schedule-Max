@@ -530,6 +530,10 @@ function renderStatus() {
   const banner = document.getElementById("llmBanner");
   banner.classList.toggle("hidden", aiReady || state.bannerDismissed);
 
+  const isDeployedBrowser = state.storageMode === "browser";
+  document.getElementById("loadDemoBtn").classList.toggle("hidden", isDeployedBrowser);
+  document.getElementById("emptyDemoBtn").classList.toggle("hidden", isDeployedBrowser);
+
   document.getElementById("recheckAllBtn").classList.toggle("hidden", s.total_courses === 0);
   document.getElementById("clearAllBtn").classList.toggle("hidden", s.total_courses === 0);
 }
@@ -1725,7 +1729,7 @@ function wireEvents() {
   // Export consolidated .ics (respects active filters)
   document.getElementById("exportIcsBtn").addEventListener("click", async () => {
     if (state.courses.length === 0) {
-      showToast("Add courses or load the demo term before exporting.", "error");
+      showToast("Add a course before exporting.", "error");
       return;
     }
     const visible = getFilteredEvents();
@@ -2074,7 +2078,7 @@ function wireEvents() {
     e.preventDefault();
     const courseIdVal = document.getElementById("manualCourseSelect").value;
     if (!courseIdVal) {
-      showFormFeedback("manualFormFeedback", "Create or import a course first (or load the demo term).", "error");
+      showFormFeedback("manualFormFeedback", "Create or import a course first.", "error");
       return;
     }
 
