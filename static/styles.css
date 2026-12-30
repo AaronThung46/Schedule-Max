@@ -1506,6 +1506,12 @@ html, body {
   color: var(--danger);
 }
 
+.feedback-retry-row {
+  margin-top: 8px;
+  display: flex;
+  justify-content: flex-start;
+}
+
 .modal-actions {
   display: flex;
   justify-content: flex-end;

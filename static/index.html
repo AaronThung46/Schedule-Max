@@ -720,8 +720,10 @@
         <div class="form-row">
           <label for="byokPreset">Provider</label>
           <select id="byokPreset">
-            <option value="gemini">Google Gemini (Recommended — free tier)</option>
-            <option value="openai">OpenAI</option>
+            <option value="gemini">Google Gemini (Budget default + fallback)</option>
+            <option value="openai">OpenAI (Budget default + fallback)</option>
+            <option value="anthropic">Anthropic Claude (Budget default + fallback)</option>
+            <option value="xai">xAI Grok (OpenAI-compatible)</option>
             <option value="groq">Groq (OpenAI-compatible — free tier)</option>
             <option value="openrouter">OpenRouter (OpenAI-compatible)</option>
             <option value="custom">Custom OpenAI-compatible endpoint</option>
@@ -741,13 +743,18 @@
 
         <div class="form-grid-2">
           <div class="form-row">
-            <label for="byokModel">Model</label>
-            <input id="byokModel" type="text" value="gemini-3.5-flash" />
+            <label for="byokModel">Primary model <span class="muted">(budget)</span></label>
+            <input id="byokModel" type="text" value="gemini-3.5-flash-lite" />
           </div>
-          <div class="form-row" id="byokBaseUrlRow">
-            <label for="byokBaseUrl">Base URL</label>
-            <input id="byokBaseUrl" type="url" placeholder="https://api.openai.com/v1" />
+          <div class="form-row">
+            <label for="byokFallbackModel">Fallback model <span class="muted">(on 503)</span></label>
+            <input id="byokFallbackModel" type="text" value="gemini-3.8-flash" placeholder="Optional backup model" />
           </div>
+        </div>
+
+        <div class="form-row" id="byokBaseUrlRow">
+          <label for="byokBaseUrl">Base URL</label>
+          <input id="byokBaseUrl" type="url" placeholder="https://api.openai.com/v1" />
         </div>
 
         <div id="byokFeedback" class="form-feedback hidden"></div>

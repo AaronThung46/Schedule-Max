@@ -14,15 +14,21 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # LLM configuration
+    # LLM configuration (primary budget model + automatic fallback on 503/traffic)
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_fallback_model: str = "gemini-3.8-flash"
 
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
-    openai_model: str = "gpt-4o-mini"
+    openai_model: str = "gpt-6-luna"
+    openai_fallback_model: str = "gpt-6.1-terra"
 
-    llm_provider: Literal["auto", "gemini", "openai"] = "auto"
+    anthropic_api_key: str = ""
+    anthropic_model: str = "claude-haiku-5-5"
+    anthropic_fallback_model: str = "claude-sonnet-5-6"
+
+    llm_provider: Literal["auto", "gemini", "openai", "anthropic"] = "auto"
 
     # Scraper limits
     scraper_max_linked_pages: int = 6
@@ -47,16 +53,21 @@ class Settings(BaseSettings):
         """Return the configured LLM provider name, or None if unavailable."""
         has_gemini = bool(self.gemini_api_key.strip())
         has_openai = bool(self.openai_api_key.strip())
+        has_anthropic = bool(self.anthropic_api_key.strip())
 
         if self.llm_provider == "gemini":
             return "gemini" if has_gemini else None
         if self.llm_provider == "openai":
             return "openai" if has_openai else None
+        if self.llm_provider == "anthropic":
+            return "anthropic" if has_anthropic else None
 
         if has_gemini:
             return "gemini"
         if has_openai:
             return "openai"
+        if has_anthropic:
+            return "anthropic"
         return None
 
     def resolved_db_path(self) -> Path:

@@ -54,7 +54,15 @@ Rules:
 
 MAX_TOTAL_CHARS = 85_000
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-MAX_RETRIES = 3
+MAX_RETRIES_PER_MODEL = 2
+
+
+class UpstreamTrafficError(RuntimeError):
+    """Raised when primary and fallback AI models fail due to high API traffic (503/429)."""
+
+    def __init__(self, message: str, tried_models: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.tried_models = tried_models or []
 
 GEMINI_RESPONSE_SCHEMA = {
     "type": "OBJECT",
@@ -283,14 +291,24 @@ def build_standalone_prompt(
 class LLMOverride:
     """Per-request BYOK credentials supplied via HTTP headers (never persisted or logged)."""
 
-    provider: str  # "gemini" | "openai"
+    provider: str  # "gemini" | "openai" | "anthropic"
     api_key: str
     model: str | None = None
+    fallback_model: str | None = None
     base_url: str | None = None
 
 
+def _build_model_chain(primary: str, fallback: str | None) -> list[str]:
+    models: list[str] = []
+    for m in (primary, fallback or ""):
+        cleaned = m.strip()
+        if cleaned and cleaned not in models:
+            models.append(cleaned)
+    return models
+
+
 class LLMExtractor:
-    """Calls Gemini or an OpenAI-compatible API to extract structured schedule events."""
+    """Calls Gemini, OpenAI-compatible, or Anthropic APIs with automatic fallback models."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -305,7 +323,24 @@ class LLMExtractor:
             return self.settings.gemini_model
         if self.provider == "openai":
             return self.settings.openai_model
+        if self.provider == "anthropic":
+            return self.settings.anthropic_model
         return None
+
+    @property
+    def fallback_model_name(self) -> str | None:
+        if self.provider == "gemini":
+            return self.settings.gemini_fallback_model or None
+        if self.provider == "openai":
+            return self.settings.openai_fallback_model or None
+        if self.provider == "anthropic":
+            return self.settings.anthropic_fallback_model or None
+        return None
+
+    def model_chain(self) -> list[str]:
+        if not self.model_name:
+            return []
+        return _build_model_chain(self.model_name, self.fallback_model_name)
 
     def with_override(self, override: LLMOverride | None) -> LLMExtractor:
         """Return a request-scoped extractor using BYOK headers if provided."""
@@ -321,6 +356,11 @@ class LLMExtractor:
                     "llm_provider": "gemini",
                     "gemini_api_key": api_key,
                     "gemini_model": (override.model or self.settings.gemini_model).strip(),
+                    "gemini_fallback_model": (
+                        override.fallback_model
+                        if override.fallback_model is not None
+                        else self.settings.gemini_fallback_model
+                    ).strip(),
                 }
             )
             return LLMExtractor(scoped)
@@ -331,48 +371,102 @@ class LLMExtractor:
                     "openai_api_key": api_key,
                     "openai_base_url": (override.base_url or self.settings.openai_base_url).strip(),
                     "openai_model": (override.model or self.settings.openai_model).strip(),
+                    "openai_fallback_model": (
+                        override.fallback_model
+                        if override.fallback_model is not None
+                        else self.settings.openai_fallback_model
+                    ).strip(),
+                }
+            )
+            return LLMExtractor(scoped)
+        if provider == "anthropic":
+            scoped = self.settings.model_copy(
+                update={
+                    "llm_provider": "anthropic",
+                    "anthropic_api_key": api_key,
+                    "anthropic_model": (override.model or self.settings.anthropic_model).strip(),
+                    "anthropic_fallback_model": (
+                        override.fallback_model
+                        if override.fallback_model is not None
+                        else self.settings.anthropic_fallback_model
+                    ).strip(),
                 }
             )
             return LLMExtractor(scoped)
         raise ValueError(f"Unsupported LLM provider: {override.provider}")
 
     async def test_connection(self) -> tuple[str, str]:
-        """Run a minimal ping against the active LLM provider to verify key + model."""
+        """Run a minimal ping against the active LLM provider (primary → fallback)."""
         provider = self.provider
         if not provider:
             raise ValueError("No API key provided or configured.")
-        model = self.model_name or ""
-        if provider == "gemini":
-            api_key = self.settings.gemini_api_key.strip()
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model}:generateContent?key={api_key}"
-            )
-            payload = {
-                "contents": [{"role": "user", "parts": [{"text": 'Reply with {"ok": true}'}]}],
-                "generationConfig": {
-                    "temperature": 0.0,
-                    "maxOutputTokens": 16,
-                    "responseMimeType": "application/json",
-                },
-            }
-            await self._post_with_retry(url, payload, provider_label=f"Gemini ({model})")
-            return provider, model
+        models = self.model_chain()
+        last_traffic_err: UpstreamTrafficError | None = None
 
-        api_key = self.settings.openai_api_key.strip()
-        base_url = self.settings.openai_base_url.rstrip("/")
-        url = f"{base_url}/chat/completions"
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        payload = {
-            "model": model,
-            "temperature": 0.0,
-            "max_tokens": 16,
-            "messages": [{"role": "user", "content": "Reply with OK"}],
-        }
-        await self._post_with_retry(
-            url, payload, headers=headers, provider_label=f"OpenAI-compatible ({model})"
-        )
-        return provider, model
+        for model in models:
+            try:
+                if provider == "gemini":
+                    api_key = self.settings.gemini_api_key.strip()
+                    url = (
+                        f"https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{model}:generateContent?key={api_key}"
+                    )
+                    payload = {
+                        "contents": [{"role": "user", "parts": [{"text": 'Reply with {"ok": true}'}]}],
+                        "generationConfig": {
+                            "temperature": 0.0,
+                            "maxOutputTokens": 16,
+                            "responseMimeType": "application/json",
+                        },
+                    }
+                    await self._post_with_retry(url, payload, provider_label=f"Gemini ({model})")
+                    return provider, model
+
+                if provider == "anthropic":
+                    api_key = self.settings.anthropic_api_key.strip()
+                    headers = {
+                        "x-api-key": api_key,
+                        "anthropic-version": "2023-06-01",
+                        "Content-Type": "application/json",
+                    }
+                    payload = {
+                        "model": model,
+                        "max_tokens": 16,
+                        "temperature": 0.0,
+                        "messages": [{"role": "user", "content": "Reply with OK"}],
+                    }
+                    await self._post_with_retry(
+                        "https://api.anthropic.com/v1/messages",
+                        payload,
+                        headers=headers,
+                        provider_label=f"Anthropic ({model})",
+                    )
+                    return provider, model
+
+                api_key = self.settings.openai_api_key.strip()
+                base_url = self.settings.openai_base_url.rstrip("/")
+                url = f"{base_url}/chat/completions"
+                headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+                payload = {
+                    "model": model,
+                    "temperature": 0.0,
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "Reply with OK"}],
+                }
+                await self._post_with_retry(
+                    url, payload, headers=headers, provider_label=f"OpenAI-compatible ({model})"
+                )
+                return provider, model
+            except UpstreamTrafficError as exc:
+                last_traffic_err = exc
+                continue
+
+        tried = " → ".join(models)
+        raise UpstreamTrafficError(
+            f"The AI API is experiencing high traffic (503/429). Tried: {tried}. "
+            "Please wait a moment and click Retry.",
+            tried_models=models,
+        ) from last_traffic_err
 
     async def extract(
         self,
@@ -397,15 +491,37 @@ class LLMExtractor:
 
         user_prompt = _build_user_prompt(documents, course_code=course_code, course_name=course_name)
         default_url = documents[0].url
+        models = self.model_chain()
+        last_traffic_err: UpstreamTrafficError | None = None
 
-        extra_warnings: list[str] = []
-        if provider == "gemini":
-            raw_json, extra_warnings = await self._call_gemini(user_prompt)
-        else:
-            raw_json = await self._call_openai_compatible(user_prompt)
+        for idx, model in enumerate(models):
+            extra_warnings: list[str] = []
+            try:
+                if provider == "gemini":
+                    raw_json, extra_warnings = await self._call_gemini(user_prompt, model=model)
+                elif provider == "anthropic":
+                    raw_json = await self._call_anthropic(user_prompt, model=model)
+                else:
+                    raw_json = await self._call_openai_compatible(user_prompt, model=model)
+            except UpstreamTrafficError as exc:
+                last_traffic_err = exc
+                continue
 
-        batch, warnings = _parse_batch_safely(raw_json, default_url=default_url)
-        return batch, provider, extra_warnings + warnings
+            if idx > 0:
+                extra_warnings.insert(
+                    0,
+                    f"Primary model '{models[0]}' was busy (high API traffic / 503); "
+                    f"used fallback '{model}'.",
+                )
+            batch, warnings = _parse_batch_safely(raw_json, default_url=default_url)
+            return batch, provider, extra_warnings + warnings
+
+        tried = " → ".join(models)
+        raise UpstreamTrafficError(
+            f"The AI API is currently experiencing high traffic (503/429). "
+            f"Tried: {tried}. Please wait a moment and click Retry.",
+            tried_models=models,
+        ) from last_traffic_err
 
     async def _post_with_retry(
         self,
@@ -416,20 +532,22 @@ class LLMExtractor:
     ) -> dict:
         last_err: str = ""
         async with httpx.AsyncClient(timeout=90.0) as client:
-            for attempt in range(1, MAX_RETRIES + 1):
+            for attempt in range(1, MAX_RETRIES_PER_MODEL + 1):
                 try:
                     resp = await client.post(url, json=payload, headers=headers)
                 except httpx.RequestError as exc:
                     last_err = f"{provider_label} network error: {exc}"
-                    if attempt < MAX_RETRIES:
-                        await asyncio.sleep(1.5 * (2 ** (attempt - 1)))
+                    if attempt < MAX_RETRIES_PER_MODEL:
+                        await asyncio.sleep(1.5 * attempt)
                         continue
-                    raise RuntimeError(last_err) from exc
+                    raise UpstreamTrafficError(last_err) from exc
 
-                if resp.status_code in RETRYABLE_STATUS_CODES and attempt < MAX_RETRIES:
+                if resp.status_code in RETRYABLE_STATUS_CODES:
                     last_err = f"{provider_label} API error ({resp.status_code}): {resp.text[:300]}"
-                    await asyncio.sleep(1.5 * (2 ** (attempt - 1)))
-                    continue
+                    if attempt < MAX_RETRIES_PER_MODEL:
+                        await asyncio.sleep(1.5 * attempt)
+                        continue
+                    raise UpstreamTrafficError(last_err)
 
                 if resp.status_code >= 400:
                     raise RuntimeError(
@@ -437,14 +555,14 @@ class LLMExtractor:
                     )
                 return resp.json()
 
-        raise RuntimeError(last_err or f"{provider_label} request failed after retries.")
+        raise UpstreamTrafficError(last_err or f"{provider_label} request failed after retries.")
 
-    async def _call_gemini(self, user_prompt: str) -> tuple[str, list[str]]:
+    async def _call_gemini(self, user_prompt: str, model: str | None = None) -> tuple[str, list[str]]:
         api_key = self.settings.gemini_api_key.strip()
-        model = self.settings.gemini_model.strip()
+        chosen_model = (model or self.settings.gemini_model).strip()
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent?key={api_key}"
+            f"{chosen_model}:generateContent?key={api_key}"
         )
         payload = {
             "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
@@ -456,7 +574,7 @@ class LLMExtractor:
                 "responseSchema": GEMINI_RESPONSE_SCHEMA,
             },
         }
-        body = await self._post_with_retry(url, payload, provider_label=f"Gemini ({model})")
+        body = await self._post_with_retry(url, payload, provider_label=f"Gemini ({chosen_model})")
 
         warnings: list[str] = []
         try:
@@ -470,15 +588,42 @@ class LLMExtractor:
         except (KeyError, IndexError) as exc:
             raise RuntimeError(f"Unexpected Gemini response format: {exc}") from exc
 
-    async def _call_openai_compatible(self, user_prompt: str) -> str:
+    async def _call_anthropic(self, user_prompt: str, model: str | None = None) -> str:
+        api_key = self.settings.anthropic_api_key.strip()
+        chosen_model = (model or self.settings.anthropic_model).strip()
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": chosen_model,
+            "max_tokens": 8192,
+            "temperature": 0.1,
+            "system": SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        body = await self._post_with_retry(
+            "https://api.anthropic.com/v1/messages",
+            payload,
+            headers=headers,
+            provider_label=f"Anthropic ({chosen_model})",
+        )
+        try:
+            parts = body["content"]
+            return "".join(p.get("text", "") for p in parts if p.get("type") == "text")
+        except (KeyError, TypeError) as exc:
+            raise RuntimeError(f"Unexpected Anthropic response format: {exc}") from exc
+
+    async def _call_openai_compatible(self, user_prompt: str, model: str | None = None) -> str:
         api_key = self.settings.openai_api_key.strip()
         base_url = self.settings.openai_base_url.rstrip("/")
-        model = self.settings.openai_model.strip()
+        chosen_model = (model or self.settings.openai_model).strip()
         url = f"{base_url}/chat/completions"
 
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         payload = {
-            "model": model,
+            "model": chosen_model,
             "temperature": 0.1,
             "response_format": {"type": "json_object"},
             "messages": [
@@ -487,7 +632,7 @@ class LLMExtractor:
             ],
         }
         body = await self._post_with_retry(
-            url, payload, headers=headers, provider_label=f"OpenAI-compatible ({model})"
+            url, payload, headers=headers, provider_label=f"OpenAI-compatible ({chosen_model})"
         )
 
         try:

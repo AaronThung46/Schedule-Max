@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from app.change_detector import reconcile_course_events
 from app.config import Settings
 from app.database import Database
-from app.extractor import LLMExtractor, LLMOverride, _parse_batch_safely
+from app.extractor import LLMExtractor, LLMOverride, UpstreamTrafficError, _parse_batch_safely
 from app.ics_export import escape_ics_text, events_to_ics, fold_ics_line
 from app.ics_import import normalize_feed_url, parse_ics_content
 from app.main import create_app
@@ -1080,3 +1080,85 @@ def test_api_ics_file_and_url_import_endpoints(
     assert preview.status_code == 200
     assert preview.json()["total_events"] == 4
     assert len(preview.json()["courses"]) == 2
+
+
+def test_llm_fallback_chain_and_503_handling(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    import app.main as main_mod
+
+    # Default model chains match requested budget primary + fallback pairs
+    gem = LLMExtractor(Settings(_env_file=None, gemini_api_key="k"))
+    assert gem.model_chain() == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+
+    oai = LLMExtractor(Settings(_env_file=None, openai_api_key="k"))
+    assert oai.model_chain() == ["gpt-6-luna", "gpt-6.1-terra"]
+
+    ant = LLMExtractor(Settings(_env_file=None, anthropic_api_key="k"))
+    assert ant.model_chain() == ["claude-haiku-5-5", "claude-sonnet-5-6"]
+
+    # BYOK override supports Anthropic & custom fallback model header
+    scoped = gem.with_override(
+        LLMOverride(
+            provider="anthropic",
+            api_key="user-ant-key",
+            model="claude-haiku-5-5",
+            fallback_model="claude-sonnet-5-6",
+        )
+    )
+    assert scoped.provider == "anthropic"
+    assert scoped.model_chain() == ["claude-haiku-5-5", "claude-sonnet-5-6"]
+
+    # Scenario 1: Primary hits 503 traffic error -> succeeds on fallback
+    calls: list[str] = []
+
+    async def fake_gemini_fallback(self, _prompt, model=None):
+        calls.append(model)
+        if model == "gemini-3.5-flash-lite":
+            raise UpstreamTrafficError("503 overloaded")
+        return (
+            '{"course_code_hint":"CS 101","events":[{"title":"Midterm","event_type":"exam","due_date":"2027-01-15","confidence":"high"}]}',
+            [],
+        )
+
+    monkeypatch.setattr(LLMExtractor, "_call_gemini", fake_gemini_fallback)
+    doc = FetchedDocument(
+        source_type="url",
+        url="https://example.edu/cs101",
+        filename=None,
+        title="CS 101",
+        content="Midterm Jan 15, 2027",
+        content_hash="h1",
+    )
+    batch, prov, warnings = asyncio.run(gem.extract([doc]))
+    assert calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+    assert prov == "gemini"
+    assert len(batch.events) == 1
+    assert any("fallback 'gemini-3.8-flash'" in w for w in warnings)
+
+    # Scenario 2: Both primary and fallback hit 503 -> HTTP 503 returned
+    async def fake_gemini_all_busy(self, _prompt, model=None):
+        raise UpstreamTrafficError(f"{model} 503 overloaded")
+
+    async def fake_crawl(**_kwargs):
+        return CrawlResult(documents=[doc], pages_fetched=1)
+
+    monkeypatch.setattr(LLMExtractor, "_call_gemini", fake_gemini_all_busy)
+    monkeypatch.setattr(main_mod, "crawl_course_urls", fake_crawl)
+
+    resp = client.post(
+        "/api/ingest/urls",
+        headers={
+            "X-LLM-Provider": "gemini",
+            "X-LLM-Api-Key": "user-key",
+            "X-LLM-Model": "gemini-3.5-flash-lite",
+            "X-LLM-Fallback-Model": "gemini-3.8-flash",
+        },
+        json={"urls": ["https://example.edu/cs101"]},
+    )
+    assert resp.status_code == 503
+    assert "gemini-3.5-flash-lite" in resp.json()["detail"]
+    assert "gemini-3.8-flash" in resp.json()["detail"]
+    assert "Retry" in resp.json()["detail"]

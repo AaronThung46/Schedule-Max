@@ -21,6 +21,7 @@ from app.demo_data import build_demo_term_payload, seed_demo_term
 from app.extractor import (
     LLMExtractor,
     LLMOverride,
+    UpstreamTrafficError,
     _parse_batch_safely,
     build_standalone_prompt,
 )
@@ -88,9 +89,11 @@ def _extract_llm_override(request: Request) -> LLMOverride | None:
     if not api_key:
         return None
     provider = (request.headers.get("x-llm-provider") or "gemini").strip().lower()
-    if provider not in ("gemini", "openai"):
+    if provider not in ("gemini", "openai", "anthropic"):
         raise HTTPException(status_code=400, detail=f"Unsupported X-LLM-Provider: {provider}")
     model = (request.headers.get("x-llm-model") or "").strip() or None
+    fallback_raw = request.headers.get("x-llm-fallback-model")
+    fallback_model = fallback_raw.strip() if fallback_raw is not None else None
     base_url = (request.headers.get("x-llm-base-url") or "").strip() or None
     if base_url:
         if provider != "openai":
@@ -100,7 +103,13 @@ def _extract_llm_override(request: Request) -> LLMOverride | None:
                 base_url = validate_safe_url(base_url)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid LLM Base URL: {exc}") from exc
-    return LLMOverride(provider=provider, api_key=api_key, model=model, base_url=base_url)
+    return LLMOverride(
+        provider=provider,
+        api_key=api_key,
+        model=model,
+        fallback_model=fallback_model,
+        base_url=base_url,
+    )
 
 
 def create_app(settings: Settings | None = None, db: Database | None = None) -> FastAPI:
@@ -178,6 +187,12 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
                     course_code=course["code"],
                     course_name=course["name"],
                 )
+            except UpstreamTrafficError as exc:
+                for doc in docs_to_extract:
+                    prev = source_by_url.get(doc.url or "")
+                    if prev:
+                        app_db.update_source_fetch(prev["id"], last_status="error", last_error=str(exc)[:300])
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
             except (RuntimeError, ValueError) as exc:
                 for doc in docs_to_extract:
                     prev = source_by_url.get(doc.url or "")
@@ -511,6 +526,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
                 course_code=payload.course_code,
                 course_name=payload.course_name,
             )
+        except UpstreamTrafficError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         warnings.extend(ext_warnings)
@@ -715,6 +732,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
                 course_code=course_code,
                 course_name=course_name,
             )
+        except UpstreamTrafficError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -778,6 +797,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
         active_extractor = extractor.with_override(_extract_llm_override(request))
         try:
             provider, model = await active_extractor.test_connection()
+        except UpstreamTrafficError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return LlmTestResponse(
@@ -1030,6 +1051,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
                 course_code=course_code,
                 course_name=course_name,
             )
+        except UpstreamTrafficError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         warnings.extend(ext_warnings)
@@ -1160,6 +1183,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
                 course_code=course_code,
                 course_name=course_name,
             )
+        except UpstreamTrafficError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -1258,6 +1283,8 @@ def create_app(settings: Settings | None = None, db: Database | None = None) -> 
                     course_code=payload.course_code,
                     course_name=payload.course_name,
                 )
+            except UpstreamTrafficError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
             except (RuntimeError, ValueError) as exc:
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
             warnings.extend(ext_warnings)

@@ -5,28 +5,48 @@ const BYOK_STORAGE_KEY = "schedule-max-byok";
 const BYOK_PRESETS = {
   gemini: {
     provider: "gemini",
-    model: "gemini-3.5-flash",
+    model: "gemini-3.5-flash-lite",
+    fallbackModel: "gemini-3.8-flash",
     baseUrl: "",
     helpHtml:
-      'Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a>',
+      'Suggested: <code>gemini-3.5-flash-lite</code> → fallback <code>gemini-3.8-flash</code> (or <code>gemini-helium</code>). Key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">aistudio.google.com/apikey</a>',
   },
   openai: {
     provider: "openai",
-    model: "gpt-4o-mini",
+    model: "gpt-6-luna",
+    fallbackModel: "gpt-6.1-terra",
     baseUrl: "https://api.openai.com/v1",
     helpHtml:
-      'Create a key at <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">platform.openai.com/api-keys</a>',
+      'Suggested: <code>gpt-6-luna</code> → fallback <code>gpt-6.1-terra</code>. Key at <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">platform.openai.com/api-keys</a>',
+  },
+  anthropic: {
+    provider: "anthropic",
+    model: "claude-haiku-5-5",
+    fallbackModel: "claude-sonnet-5-6",
+    baseUrl: "",
+    helpHtml:
+      'Suggested: <code>claude-haiku-5-5</code> → fallback <code>claude-sonnet-5-6</code>. Key at <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener noreferrer">console.anthropic.com</a>',
+  },
+  xai: {
+    provider: "openai",
+    model: "grok-build-0.1",
+    fallbackModel: "grok-4.3",
+    baseUrl: "https://api.x.ai/v1",
+    helpHtml:
+      'Suggested: <code>grok-build-0.1</code> → fallback <code>grok-4.3</code> (or <code>grok-4.20</code>). Key at <a href="https://console.x.ai" target="_blank" rel="noopener noreferrer">console.x.ai</a>',
   },
   groq: {
     provider: "openai",
     model: "llama-3.3-70b-versatile",
+    fallbackModel: "",
     baseUrl: "https://api.groq.com/openai/v1",
     helpHtml:
       'Get a free key at <a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">console.groq.com/keys</a>',
   },
   openrouter: {
     provider: "openai",
-    model: "google/gemini-3.5-flash",
+    model: "google/gemini-3.5-flash-lite",
+    fallbackModel: "google/gemini-3.8-flash",
     baseUrl: "https://openrouter.ai/api/v1",
     helpHtml:
       'Create a key at <a href="https://openrouter.ai/keys" target="_blank" rel="noopener noreferrer">openrouter.ai/keys</a>',
@@ -34,8 +54,9 @@ const BYOK_PRESETS = {
   custom: {
     provider: "openai",
     model: "",
+    fallbackModel: "",
     baseUrl: "",
-    helpHtml: "Enter any public OpenAI-compatible <code>/v1</code> base URL and model name.",
+    helpHtml: "Enter any public OpenAI-compatible <code>/v1</code> base URL, primary model, and optional fallback.",
   },
 };
 
@@ -67,10 +88,20 @@ function getByokHeaders(overrideCfg = undefined) {
     "X-LLM-Api-Key": cfg.apiKey.trim(),
   };
   if (cfg.model && cfg.model.trim()) headers["X-LLM-Model"] = cfg.model.trim();
+  if (cfg.fallbackModel !== undefined) {
+    headers["X-LLM-Fallback-Model"] = String(cfg.fallbackModel || "").trim();
+  }
   if (cfg.provider === "openai" && cfg.baseUrl && cfg.baseUrl.trim()) {
     headers["X-LLM-Base-Url"] = cfg.baseUrl.trim();
   }
   return headers;
+}
+
+function isTrafficError(err) {
+  if (!err) return false;
+  if (err.status === 503 || err.status === 429) return true;
+  const msg = String(err.message || "").toLowerCase();
+  return msg.includes("503") || msg.includes("429") || msg.includes("high traffic") || msg.includes("overloaded");
 }
 
 const state = {
@@ -254,7 +285,9 @@ async function rawFetchJson(url, options = {}) {
   }
   if (!resp.ok) {
     const detail = (data && data.detail) || `Request failed (${resp.status})`;
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = resp.status;
+    throw err;
   }
   return data;
 }
@@ -1435,6 +1468,7 @@ function applyByokPresetToForm(presetKey) {
   document.getElementById("byokBaseUrlRow").classList.toggle("hidden", !showBaseUrl);
   document.getElementById("byokHelpLink").innerHTML = preset.helpHtml;
   document.getElementById("byokModel").value = preset.model;
+  document.getElementById("byokFallbackModel").value = preset.fallbackModel || "";
   document.getElementById("byokBaseUrl").value = preset.baseUrl;
 }
 
@@ -1446,6 +1480,9 @@ function openSettingsModal() {
   if (cfg) {
     document.getElementById("byokApiKey").value = cfg.apiKey || "";
     if (cfg.model) document.getElementById("byokModel").value = cfg.model;
+    if (cfg.fallbackModel !== undefined) {
+      document.getElementById("byokFallbackModel").value = cfg.fallbackModel;
+    }
     if (cfg.baseUrl) document.getElementById("byokBaseUrl").value = cfg.baseUrl;
   } else {
     document.getElementById("byokApiKey").value = "";
@@ -1469,6 +1506,7 @@ function readByokFormConfig() {
     provider: preset.provider,
     apiKey: document.getElementById("byokApiKey").value.trim(),
     model: document.getElementById("byokModel").value.trim(),
+    fallbackModel: document.getElementById("byokFallbackModel").value.trim(),
     baseUrl: preset.provider === "openai" ? document.getElementById("byokBaseUrl").value.trim() : "",
   };
 }
@@ -1482,10 +1520,21 @@ function setModalTab(tabName) {
   });
 }
 
-function showFormFeedback(id, message, kind = "info") {
+function showFormFeedback(id, message, kind = "info", onRetry = null) {
   const el = document.getElementById(id);
   el.className = `form-feedback ${kind}`;
   el.textContent = message;
+  if (onRetry) {
+    const row = document.createElement("div");
+    row.className = "feedback-retry-row";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-secondary btn-sm";
+    btn.textContent = "Retry (Primary → Fallback)";
+    btn.addEventListener("click", onRetry);
+    row.appendChild(btn);
+    el.appendChild(row);
+  }
   el.classList.remove("hidden");
 }
 
@@ -2064,7 +2113,10 @@ function wireEvents() {
         );
       }
     } catch (err) {
-      showFormFeedback("batchFormFeedback", err.message, "error");
+      const retry = isTrafficError(err)
+        ? () => document.getElementById("batchIngestForm").requestSubmit()
+        : null;
+      showFormFeedback("batchFormFeedback", err.message, "error", retry);
     } finally {
       submitBtn.disabled = false;
       submitBtn.textContent = "Import All Classes";
@@ -2183,7 +2235,10 @@ function wireEvents() {
         showToast(`Added ${res.events_added} events to ${res.course.code}`, "success");
       }
     } catch (err) {
-      showFormFeedback("urlFormFeedback", err.message, "error");
+      const retry = isTrafficError(err)
+        ? () => document.getElementById("urlIngestForm").requestSubmit()
+        : null;
+      showFormFeedback("urlFormFeedback", err.message, "error", retry);
     } finally {
       submitBtn.disabled = false;
       submitBtn.textContent = "Scrape & Import";
@@ -2245,7 +2300,10 @@ function wireEvents() {
       showFormFeedback("pdfFormFeedback", lines.join("\n"), kind);
       await refreshAll();
     } catch (err) {
-      showFormFeedback("pdfFormFeedback", err.message, "error");
+      const retry = isTrafficError(err)
+        ? () => document.getElementById("pdfIngestForm").requestSubmit()
+        : null;
+      showFormFeedback("pdfFormFeedback", err.message, "error", retry);
     } finally {
       submitBtn.disabled = false;
       submitBtn.textContent = "Parse & Import PDF";
