@@ -754,7 +754,12 @@ html, body {
   gap: 4px;
   min-width: 0;
   background: var(--surface);
+  cursor: pointer;
   transition: background 0.12s;
+}
+
+.day-cell:hover {
+  background: var(--surface-hover);
 }
 
 .day-cell:nth-child(7n) {
@@ -776,7 +781,22 @@ html, body {
 
 .day-header {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.day-add-hint {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--accent);
+  opacity: 0;
+  padding: 0 4px;
+  transition: opacity 0.12s;
+}
+
+.day-cell:hover .day-add-hint {
+  opacity: 0.75;
 }
 
 .day-number {
@@ -887,6 +907,12 @@ html, body {
   min-height: 460px;
   overflow: hidden;
   box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: border-color 0.12s;
+}
+
+.week-col:hover {
+  border-color: var(--border-strong);
 }
 
 .week-col.today {
@@ -1875,6 +1901,78 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Month view "+N more" hover popover */
+.more-popover {
+  position: fixed;
+  z-index: 70;
+  width: 268px;
+  max-width: calc(100vw - 16px);
+  padding: 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.more-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.more-popover-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border-left: 3px solid var(--ev-color, var(--accent));
+  background: var(--surface-subtle);
+  font-size: 12px;
+}
+
+.more-popover-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.more-popover-code {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ev-color, var(--accent));
+}
+
+.more-popover-title {
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.3;
+}
+
+.more-popover-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.more-popover-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+  padding-top: 2px;
 }
 
 @keyframes slideUp {

@@ -748,6 +748,7 @@ function updatePeriodLabel() {
 }
 
 function renderActiveView() {
+  hideMorePopover();
   updatePeriodLabel();
 
   const emptyEl = document.getElementById("emptyState");
@@ -835,8 +836,9 @@ function renderMonthView(container, events) {
         : "";
 
     cellsHtml += `
-      <div class="day-cell ${isOtherMonth ? "other-month" : ""} ${isToday ? "today" : ""}">
+      <div class="day-cell ${isOtherMonth ? "other-month" : ""} ${isToday ? "today" : ""}" data-add-date="${iso}" title="Click to add an event on ${escapeHtml(iso)}">
         <div class="day-header">
+          <span class="day-add-hint" aria-hidden="true">+</span>
           <span class="day-number">${cellDate.getDate()}</span>
         </div>
         <div class="day-events">
@@ -853,11 +855,94 @@ function renderMonthView(container, events) {
   `;
 
   bindEventClicks(container);
+  bindDateCellClicks(container);
   container.querySelectorAll("[data-jump-agenda]").forEach((btn) => {
+    const iso = btn.dataset.jumpAgenda;
+    const hiddenEvents = (byDate.get(iso) || []).slice(3);
+
+    btn.addEventListener("mouseenter", () => showMorePopover(btn, iso, hiddenEvents));
+    btn.addEventListener("focus", () => showMorePopover(btn, iso, hiddenEvents));
+    btn.addEventListener("mouseleave", hideMorePopover);
+    btn.addEventListener("blur", hideMorePopover);
     btn.addEventListener("click", () => {
-      setView("agenda");
+      hideMorePopover();
+      state.anchorDate = parseISODate(iso);
+      setView("week");
     });
   });
+}
+
+let morePopoverEl = null;
+
+function getMorePopoverEl() {
+  if (!morePopoverEl) {
+    morePopoverEl = document.createElement("div");
+    morePopoverEl.className = "more-popover hidden";
+    morePopoverEl.setAttribute("role", "tooltip");
+    document.body.appendChild(morePopoverEl);
+  }
+  return morePopoverEl;
+}
+
+function showMorePopover(anchorBtn, iso, hiddenEvents) {
+  if (!hiddenEvents || hiddenEvents.length === 0) return;
+  const pop = getMorePopoverEl();
+  const dateLabel = formatShortDate(iso);
+
+  const itemsHtml = hiddenEvents
+    .map((ev) => {
+      const typeLabel = TYPE_LABELS[ev.event_type] || "Other";
+      const timeLabel = ev.due_time ? formatTime12(ev.due_time) : "All day";
+      const reviewFlag = ev.review_status === "needs_review" ? " · Needs review" : "";
+      return `
+        <div class="more-popover-item" style="--ev-color: ${escapeHtml(ev.course_color)}">
+          <div class="more-popover-top">
+            <span class="more-popover-code">${escapeHtml(ev.course_code)}</span>
+            <span class="badge badge-${escapeHtml(ev.event_type)}">${escapeHtml(typeLabel)}</span>
+          </div>
+          <div class="more-popover-title">${escapeHtml(ev.title)}</div>
+          <div class="more-popover-meta">${escapeHtml(timeLabel + reviewFlag)}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  pop.innerHTML = `
+    <div class="more-popover-header">
+      <span>${escapeHtml(dateLabel)}</span>
+      <span>${hiddenEvents.length} more</span>
+    </div>
+    ${itemsHtml}
+    <div class="more-popover-hint">Click to view in Week</div>
+  `;
+
+  // Measure then clamp cleanly inside the viewport
+  pop.style.left = "0px";
+  pop.style.top = "0px";
+  pop.classList.remove("hidden");
+
+  const anchorRect = anchorBtn.getBoundingClientRect();
+  const popRect = pop.getBoundingClientRect();
+  const margin = 8;
+
+  let left = anchorRect.left;
+  if (left + popRect.width > window.innerWidth - margin) {
+    left = Math.max(margin, window.innerWidth - popRect.width - margin);
+  }
+
+  let top = anchorRect.bottom + 6;
+  if (top + popRect.height > window.innerHeight - margin) {
+    top = Math.max(margin, anchorRect.top - popRect.height - 6);
+  }
+
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+}
+
+function hideMorePopover() {
+  if (morePopoverEl) {
+    morePopoverEl.classList.add("hidden");
+  }
 }
 
 function renderWeekView(container, events) {
@@ -899,7 +984,7 @@ function renderWeekView(container, events) {
       : `<div class="week-empty">No deadlines</div>`;
 
     colsHtml += `
-      <div class="week-col ${isToday ? "today" : ""}">
+      <div class="week-col ${isToday ? "today" : ""}" data-add-date="${iso}" title="Click to add an event on ${escapeHtml(iso)}">
         <div class="week-col-header">
           <span class="week-day-name">${WEEKDAYS[d.getDay()]}</span>
           <span class="week-day-num">${d.getDate()}</span>
@@ -911,6 +996,25 @@ function renderWeekView(container, events) {
 
   container.innerHTML = colsHtml;
   bindEventClicks(container);
+  bindDateCellClicks(container);
+}
+
+function openAddEventForDate(iso) {
+  openModal("manual");
+  const dateInput = document.getElementById("manualDate");
+  if (dateInput) dateInput.value = iso;
+  const titleInput = document.getElementById("manualTitle");
+  if (titleInput) setTimeout(() => titleInput.focus(), 40);
+}
+
+function bindDateCellClicks(container) {
+  container.querySelectorAll("[data-add-date]").forEach((cell) => {
+    cell.addEventListener("click", (e) => {
+      if (e.target.closest("[data-event-id], [data-jump-agenda]")) return;
+      hideMorePopover();
+      openAddEventForDate(cell.dataset.addDate);
+    });
+  });
 }
 
 function renderAgendaView(container, events) {
